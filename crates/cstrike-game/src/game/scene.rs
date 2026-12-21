@@ -928,7 +928,7 @@ impl Running {
             (iview, scene, rect)
         });
         let overlay = self.draw_hud();
-        self.update_audio(refdef.vieworg, (forward, right, up), view_entity, time);
+        self.update_audio(refdef.vieworg, (forward, right, up), view_entity);
         let only_client_draw = refdef.only_client_draw;
         // V_RenderView needs cls.state == active and signon 2: otherwise only the frame clear and
         // the 2D layers (the loading dialog over black while reconnecting).
@@ -1080,7 +1080,7 @@ impl Running {
     /// `S_Update(r_origin, vpn, vright, vup)` after the frame's view: the predicted movement's
     /// `PM_PlaySound`s on the local player first, then spatialization from the entities of the
     /// latest packet (brush models at their centre) and the mix.
-    fn update_audio(&mut self, origin: [f32; 3], (forward, right, up): ([f32; 3], [f32; 3], [f32; 3]), view_entity: usize, time: f64) {
+    fn update_audio(&mut self, origin: [f32; 3], (forward, right, up): ([f32; 3], [f32; 3], [f32; 3]), view_entity: usize) {
         let pm_sounds = self.client.take_pmove_sounds();
         let Some(audio) = &mut self.audio else { return };
         let player = i32::from(self.client.protocol().playernum) + 1;
@@ -1116,7 +1116,7 @@ impl Running {
             Some(w) => gs_pmove::trace::player_trace(w, &physents, 2, a, b, gs_pmove::trace::trace_flags::WORLD_ONLY, -1).fraction,
             None => 1.0,
         };
-        let view = crate::audio::PluginView { forward, up, time, trace: &trace };
+        let view = crate::audio::PluginView { forward, up, realtime: self.realtime, trace: &trace };
         if let Some(p) = audio.update(&self.console, listener, &view, self.client.sys_timescale()) {
             // SX_RoomFX: the new preset's values into the room cvars.
             let values = [

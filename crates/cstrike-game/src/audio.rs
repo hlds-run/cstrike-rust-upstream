@@ -55,8 +55,8 @@ pub struct PluginView<'a> {
     /// The view's `vpn` and `vup`.
     pub forward: [f32; 3],
     pub up: [f32; 3],
-    /// `cl.time`.
-    pub time: f64,
+    /// The host's `realtime`.
+    pub realtime: f64,
     /// How far a line gets through the world (0–1).
     pub trace: &'a dyn Fn([f32; 3], [f32; 3]) -> f32,
 }
@@ -579,7 +579,7 @@ impl Audio {
             up: view.up,
             view_entity: listener.view_entity,
             entity_origins: &listener.entity_origins,
-            time: view.time,
+            realtime: view.realtime,
             paused: listener.paused,
             underwater: listener.underwater,
             cvar: &v,

@@ -47,8 +47,9 @@ pub struct SoundFrame<'a> {
     pub view_entity: i32,
     /// The latest packet's entity origins by index (brush models at their centre).
     pub entity_origins: &'a [Option<[f32; 3]>],
-    /// `cl.time`.
-    pub time: f64,
+    /// The host's `realtime`, which only goes on: `cl.time` is pulled back by the server's
+    /// clock (a fifth of a second and more on a busy one) and starts over on a new level.
+    pub realtime: f64,
     pub paused: bool,
     /// The view is under water.
     pub underwater: bool,
