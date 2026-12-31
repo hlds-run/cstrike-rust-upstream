@@ -468,6 +468,7 @@ mod tests {
             bbmax: [0.0; 3],
             flags: 0,
             bones: vec![bone("root", -1, [0.0, 0.0, 0.0, 0.0, 0.0, root_yaw]), bone("tip", 0, [10.0, 0.0, 0.0, 0.0, 0.0, 0.0])],
+            skeleton: 0,
             controllers: Vec::new(),
             hitboxes: Vec::new(),
             sequences: vec![seq],

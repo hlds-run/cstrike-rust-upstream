@@ -9,6 +9,8 @@
 use gs_effects::{Effects, Env, ModelId, Vertex};
 use gs_pmove::math::{Vec3, add, angle_vectors, scale, sub};
 
+use crate::smokes::same_place;
+
 /// `CMiniMem` blocks: the most particles alive at once.
 const MAX_PARTICLES: usize = 1875;
 /// `TRIANGLE_FPS`.
@@ -136,8 +138,8 @@ impl Frustum {
 pub(crate) enum Kind {
     /// `CBaseParticle`: the rain splash and ripple.
     Base,
-    /// `CPartSmokeGrenade`.
-    Smoke { damp_mod: bool, spawn_inside: bool, ring_origin: Vec3 },
+    /// `CPartSmokeGrenade`; `cloud` is where the grenade it is of went off.
+    Smoke { damp_mod: bool, spawn_inside: bool, ring_origin: Vec3, cloud: Vec3 },
     /// `CPartRainDrop`.
     RainDrop { touched: bool },
     /// `CPartSnowFlake`; `address` stands in for the heap address its jitter phase adds.
@@ -382,7 +384,7 @@ impl Particle {
             }
         }
         self.core_think(ctx);
-        let Kind::Smoke { damp_mod, spawn_inside, ring_origin } = &mut self.kind else { return };
+        let Kind::Smoke { damp_mod, spawn_inside, ring_origin, .. } = &mut self.kind else { return };
         if self.damping_time != 0.0 && t >= self.damping_time && !*damp_mod {
             *damp_mod = true;
             self.damping_time = later(t, 0.2);
@@ -527,11 +529,18 @@ impl Particle {
                 }
             }
             touch = Some((tr.endpos, n, tr.ent));
-        } else if self.collision_flags & collide::WATER_TRACE != 0 && !self.in_water && env.point_contents(self.origin) == CONTENTS_WATER {
-            touch = Some((self.origin, [0.0, 0.0, 1.0], 0));
-            self.in_water = true;
-            if self.collision_flags & collide::KILL != 0 {
-                self.die_time = t;
+        } else {
+            // At rest in the open it moves no more, and the world does not either: the trace
+            // would find the same for the rest of its life.
+            if self.origin == self.prev_origin && self.velocity == [0.0; 3] && self.gravity == 0.0 {
+                self.collision_flags &= !collide::WORLD;
+            }
+            if self.collision_flags & collide::WATER_TRACE != 0 && !self.in_water && env.point_contents(self.origin) == CONTENTS_WATER {
+                touch = Some((self.origin, [0.0, 0.0, 1.0], 0));
+                self.in_water = true;
+                if self.collision_flags & collide::KILL != 0 {
+                    self.die_time = t;
+                }
             }
         }
         self.prev_origin = self.origin;
@@ -675,7 +684,7 @@ impl Particle {
         };
         let v = |pos: Vec3, uv: [f32; 2]| Vertex { pos, uv, color };
         let (vtl, vll, vlr, vtr) = (v(tl, [0.0, 0.0]), v(ll, [0.0, 1.0]), v(lr, [1.0, 1.0]), v(tr, [1.0, 0.0]));
-        Some(Quad { sprite, frame: self.frame, additive, vertices: [vtl, vll, vlr, vtl, vlr, vtr] })
+        Some(Quad { sprite, frame: self.frame, additive, elsewhere: false, vertices: [vtl, vll, vlr, vtl, vlr, vtr] })
     }
 }
 
@@ -687,6 +696,8 @@ pub struct Quad {
     pub sprite: ModelId,
     pub frame: i32,
     pub additive: bool,
+    /// Of a cloud the host draws its own way ([`ParticleMan::drawn_elsewhere`]).
+    pub elsewhere: bool,
     pub vertices: [Vertex; 6],
 }
 
@@ -701,8 +712,12 @@ pub struct FrameInput {
     pub cl_viewangles: Vec3,
     /// The local player entity's origin (the sort key and the grass fade, not the camera).
     pub player_origin: Vec3,
-    /// Projection · modelview of this frame's view, column-major, clip depth 0..w.
-    pub view_projection: [f32; 16],
+    /// Projection · modelview of this frame's view, column-major, clip depth 0..w; `None` in a
+    /// frame that is not drawn: the particles go on, and none makes a quad.
+    pub view_projection: Option<[f32; 16]>,
+    /// A map view or an inset shows the clouds the host draws its own way too
+    /// ([`ParticleMan::drawn_elsewhere`]): their puffs make quads, marked.
+    pub elsewhere_too: bool,
     /// `g_flGravity`: `sv_gravity` as `HUD_TempEntUpdate` cached it.
     pub gravity: f32,
     /// `g_Environment.m_flOldTime` (the snowflake jitter step).
@@ -720,6 +735,9 @@ pub struct ParticleMan {
     view_angles: Vec3,
     /// Snowflakes made so far (their stand-in heap addresses).
     serial: u32,
+    /// Where the smoke grenades went off whose clouds the host draws its own way this frame:
+    /// their puffs make no quads, or marked ones ([`FrameInput::elsewhere_too`]).
+    pub drawn_elsewhere: Vec<Vec3>,
 }
 
 impl ParticleMan {
@@ -770,7 +788,7 @@ impl ParticleMan {
         let mut pop = |this: &mut Self, yaw: f32, lift: f32, spawn_inside: bool| {
             let (fwd, _, _) = angle_vectors([0.0, yaw, 0.0]);
             let vel = add(scale(fwd, 375.0), scale(up, lift));
-            if let Some(p) = gas_smoke(fx, env, time, this.particles.len(), origin, vel, false, spawn_inside) {
+            if let Some(p) = gas_smoke(fx, env, time, this.particles.len(), origin, origin, vel, false, spawn_inside) {
                 this.particles.push(p);
             }
         };
@@ -792,7 +810,9 @@ impl ParticleMan {
         if !paused {
             self.view_angles = input.view_angles;
         }
-        let frustum = Frustum::new(&input.view_projection);
+        let frustum = input.view_projection.as_ref().map(Frustum::new);
+        let elsewhere = &self.drawn_elsewhere;
+        let taken = |p: &Particle| matches!(p.kind, Kind::Smoke { cloud, .. } if elsewhere.iter().any(|&o| same_place(o, cloud)));
         let mut visible = Vec::new();
         let mut dead = vec![false; self.particles.len()];
         let mut dead_count = 0;
@@ -811,7 +831,10 @@ impl ParticleMan {
         let total = self.particles.len();
         for i in (0..total).rev() {
             let p = &mut self.particles[i];
-            if p.visible(time, &frustum, env) {
+            if let Some(frustum) = &frustum
+                && (input.elsewhere_too || !taken(p))
+                && p.visible(time, frustum, env)
+            {
                 let d = sub(input.player_origin, p.origin);
                 p.distance = ((d[0] * d[0] + 0.0) + d[1] * d[1]) + d[2] * d[2];
                 visible.push(i);
@@ -828,7 +851,8 @@ impl ParticleMan {
         let spawned = std::mem::take(&mut ctx.spawned);
         visible.sort_by(|&a, &b| self.particles[b].distance.total_cmp(&self.particles[a].distance));
         let view_angles = self.view_angles;
-        let quads = visible.iter().filter_map(|&i| self.particles[i].draw(time, view_angles, env)).collect();
+        let particles = &mut self.particles;
+        let quads = visible.iter().filter_map(|&i| Some(Quad { elsewhere: taken(&particles[i]), ..particles[i].draw(time, view_angles, env)? })).collect();
         let mut index = 0;
         self.particles.retain(|_| {
             index += 1;
@@ -840,10 +864,10 @@ impl ParticleMan {
     }
 }
 
-/// `CreateGasSmoke(origin, vel, bInside, bSpawnInside, bBlowable 1)`; `live` particles already
-/// use pool blocks.
+/// `CreateGasSmoke(origin, vel, bInside, bSpawnInside, bBlowable 1)` for the grenade that went off
+/// at `cloud`; `live` particles already use pool blocks.
 #[allow(clippy::too_many_arguments)]
-fn gas_smoke(fx: &mut Effects, env: &dyn Env, now: f32, live: usize, origin: Vec3, vel: Vec3, inside: bool, spawn_inside: bool) -> Option<Particle> {
+fn gas_smoke(fx: &mut Effects, env: &dyn Env, now: f32, live: usize, cloud: Vec3, origin: Vec3, vel: Vec3, inside: bool, spawn_inside: bool) -> Option<Particle> {
     let Some(sprite) = env.model_by_name(GAS_PUFF) else {
         log::debug!("Couldn't load Sprite: {GAS_PUFF}");
         return None;
@@ -863,7 +887,7 @@ fn gas_smoke(fx: &mut Effects, env: &dyn Env, now: f32, live: usize, origin: Vec
     fx.random_float(1.0, 1.5);
     let grey = fx.random_float(155.0, 175.0);
     // InitializeSprite with normal (0,0,1): the puff starts at roll 1°.
-    let kind = Kind::Smoke { damp_mod: false, spawn_inside, ring_origin: origin };
+    let kind = Kind::Smoke { damp_mod: false, spawn_inside, ring_origin: origin, cloud };
     let mut p = Particle::new(kind, origin, [0.0, 0.0, 1.0], Some(sprite.id), size, 190.0, now);
     p.frame = frame;
     p.collision_flags = collide::WORLD;
@@ -883,7 +907,7 @@ fn gas_inside(ctx: &mut ThinkCtx, o: Vec3) {
     let up = [0.0, 0.0, 1.0];
     let add_puff = |ctx: &mut ThinkCtx, at: Vec3| {
         let live = ctx.live + ctx.spawned.len();
-        if let Some(p) = gas_smoke(ctx.fx, ctx.env, ctx.t, live, at, [0.0; 3], true, false) {
+        if let Some(p) = gas_smoke(ctx.fx, ctx.env, ctx.t, live, o, at, [0.0; 3], true, false) {
             ctx.spawned.push(p);
         }
     };
@@ -982,7 +1006,8 @@ pub(crate) mod tests {
             view_angles: [0.0; 3],
             cl_viewangles: [0.0; 3],
             player_origin: [0.0; 3],
-            view_projection: view_down_x(),
+            view_projection: Some(view_down_x()),
+            elsewhere_too: false,
             gravity: 800.0,
             weather_old_time: time,
         }
@@ -1026,6 +1051,72 @@ pub(crate) mod tests {
         assert!((origin[2] - 13.0).abs() < 0.01, "short of the floor (0.6 of the step) plus the normal: {}", origin[2]);
         let quads = pm.update(&mut fx, &env, &input(10.1));
         assert!(!quads.is_empty() && quads.iter().all(|q| q.additive), "the splash is drawn additive");
+    }
+
+    #[test]
+    fn a_smoke_grown_traces_only_its_moving_puffs_and_grows_unseen_as_seen() {
+        /// The floor, its traces counted.
+        struct Counted(std::cell::Cell<usize>);
+        impl Env for Counted {
+            fn model(&self, _: i32) -> Option<ModelInfo> {
+                None
+            }
+            fn model_by_name(&self, n: &str) -> Option<ModelInfo> {
+                Floor { sky_above: true }.model_by_name(n)
+            }
+            fn entity(&self, _: i32) -> Option<EntityInfo> {
+                None
+            }
+            fn trace(&self, start: Vec3, end: Vec3, flags: i32) -> Trace {
+                self.0.set(self.0.get() + 1);
+                Floor { sky_above: true }.trace(start, end, flags)
+            }
+            fn box_in_pvs(&self, _: Vec3, _: Vec3) -> bool {
+                true
+            }
+            fn max_clients(&self) -> i32 {
+                32
+            }
+        }
+        impl ParticleEnv for Counted {
+            fn point_contents(&self, _: Vec3) -> i32 {
+                -1
+            }
+            fn trace_texture(&self, _: i32, _: Vec3, _: Vec3) -> Option<String> {
+                None
+            }
+            fn light_at_point(&self, _: Vec3) -> Vec3 {
+                [255.0; 3]
+            }
+            fn texture_type(&self, _: &str) -> u8 {
+                b'C'
+            }
+            fn grass_textures(&self) -> bool {
+                false
+            }
+        }
+        // The puffs left a second after a detonation, whether its frames were drawn, and what
+        // the frame after it traced.
+        let run = |drawn: bool| {
+            let env = Counted(std::cell::Cell::new(0));
+            let mut fx = Effects::new(&[0; 768], gs_effects::EngineRng::new(1));
+            let mut pm = ParticleMan::default();
+            let frame = |time: f32| if drawn { input(time) } else { FrameInput { view_projection: None, ..input(time) } };
+            pm.update(&mut fx, &env, &frame(10.0));
+            pm.smoke_pop(&mut fx, &env, 10.0, [400.0, 0.0, 100.0]);
+            for k in 1..100 {
+                let quads = pm.update(&mut fx, &env, &frame(10.0 + k as f32 * 0.01));
+                assert!(drawn || quads.is_empty());
+            }
+            env.0.set(0);
+            pm.update(&mut fx, &env, &frame(11.0));
+            let puffs: Vec<(Vec3, f32)> = pm.particles().iter().map(|p| (p.origin, p.size)).collect();
+            (puffs, env.0.get())
+        };
+        let (puffs, traces) = run(true);
+        assert_eq!(puffs.len(), 18 + 19, "the outer puffs and the inside ones");
+        assert!(traces <= 18, "the inside puffs lie still: {traces}");
+        assert_eq!(run(false), (puffs, traces));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "cstrike-game"
-description = "Counter-Strike 1.6 client: the game, run by an executable with the plugins it builds in"
+description = "Counter-Strike 1.6 client: the game, with the plugins in the folder beside it"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -16,6 +16,7 @@ ureq.workspace = true
 url.workspace = true
 cs-client.workspace = true
 cs-plugin.workspace = true
+cs-plugin-file.workspace = true
 env_logger.workspace = true
 glam.workspace = true
 gs-assets.workspace = true
@@ -39,8 +40,10 @@ gs-voicecodec.workspace = true
 gs-studio.workspace = true
 gs-world.workspace = true
 image.workspace = true
+libloading.workspace = true
 log.workspace = true
 pollster.workspace = true
+rfd.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 

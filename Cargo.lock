@@ -716,14 +716,18 @@ dependencies = [
 name = "cs-plugin"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "cs-client",
+ "cs-plugin-file",
  "glam",
  "gs-assets",
  "gs-client",
+ "gs-common",
  "gs-console",
  "gs-draw",
  "gs-fs",
  "gs-gameui",
+ "gs-pmove",
  "gs-protocol",
  "gs-render",
  "gs-sound",
@@ -732,6 +736,14 @@ dependencies = [
  "log",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "cs-plugin-file"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -762,9 +774,21 @@ name = "cstrike-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cs-plugin",
- "cstrike-game",
+ "cstrike-engine",
  "embed-resource",
+]
+
+[[package]]
+name = "cstrike-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cs-plugin",
+ "cs-plugin-file",
+ "cstrike-game",
+ "num-traits",
+ "smallvec",
+ "wgpu",
 ]
 
 [[package]]
@@ -778,6 +802,7 @@ dependencies = [
  "cookie_store",
  "cs-client",
  "cs-plugin",
+ "cs-plugin-file",
  "env_logger",
  "glam",
  "gs-assets",
@@ -801,8 +826,10 @@ dependencies = [
  "gs-voicecodec",
  "gs-world",
  "image",
+ "libloading",
  "log",
  "pollster",
+ "rfd",
  "ureq",
  "url",
  "webview2-com",
@@ -938,6 +965,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
 ]
 
@@ -1099,6 +1128,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
+name = "fixedbitset"
+version = "0.5.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
+
+[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1165,6 +1200,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "frags"
+version = "0.1.0"
+dependencies = [
+ "cstrike-engine",
 ]
 
 [[package]]
@@ -1391,6 +1433,7 @@ name = "gs-gameui"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "cs-plugin-file",
  "gs-common",
  "gs-console",
  "gs-formats",
@@ -1448,6 +1491,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "gs-assets",
+ "gs-common",
  "gs-draw",
  "gs-formats",
  "gs-studio",
@@ -1522,7 +1566,6 @@ dependencies = [
 name = "gs-voicecodec"
 version = "0.1.0"
 dependencies = [
- "cc",
  "cpal",
  "gs-common",
  "gs-sound",
@@ -2113,6 +2156,7 @@ dependencies = [
  "naga-types",
  "num-traits",
  "once_cell",
+ "petgraph",
  "rustc-hash 1.1.0",
  "spirv",
  "thiserror 2.0.21",
@@ -2274,10 +2318,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-uniform-type-identifiers 0.3.2",
 ]
 
 [[package]]
@@ -2556,7 +2602,7 @@ dependencies = [
  "objc2-link-presentation",
  "objc2-quartz-core 0.2.2",
  "objc2-symbols",
- "objc2-uniform-type-identifiers",
+ "objc2-uniform-type-identifiers 0.2.2",
  "objc2-user-notifications",
 ]
 
@@ -2581,6 +2627,16 @@ dependencies = [
  "block2 0.5.1",
  "objc2 0.5.3",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "objc2-uniform-type-identifiers"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7902ac02859fc1f7045f8b598c63f1ae0cc7efeaa06a9bc9f3d9a3c955974fa4"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -2684,6 +2740,17 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "petgraph"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
+dependencies = [
+ "fixedbitset",
+ "hashbrown 0.15.5",
+ "indexmap",
+]
 
 [[package]]
 name = "phf"
@@ -3006,6 +3073,30 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
+
+[[package]]
+name = "rfd"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4b9d4857b10297ffb0f64cae711e983a7aeaee561848d56d429d3858bd8ed93"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-uniform-type-identifiers 0.3.2",
+ "percent-encoding",
+ "raw-window-handle",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "ring"

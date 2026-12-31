@@ -3,6 +3,7 @@
 
 use std::any::Any;
 
+use gs_common::token::quoted;
 use gs_formats::keyvalues::Block;
 use gs_vgui::controls::button::Button;
 use gs_vgui::controls::message_box::MessageBox;
@@ -583,7 +584,7 @@ impl PageHooks for KeyboardPage {
     fn on_apply_changes(&mut self, ui: &mut Ui, _me: PanelId, _s: &mut dyn Surface) {
         let mut host = self.host.borrow_mut();
         for k in self.keys_to_unbind.drain(..) {
-            host.client_cmd(&format!("unbind \"{k}\"\n"));
+            host.client_cmd(&format!("unbind {}\n", quoted(&k)));
         }
         drop(host);
         self.bindings.iter_mut().for_each(|b| *b = None);
@@ -594,7 +595,7 @@ impl PageHooks for KeyboardPage {
             }
             for key in [d.get_str("Key"), d.get_str("AltKey")] {
                 if !key.is_empty() {
-                    self.host.borrow_mut().client_cmd(&format!("bind \"{key}\" \"{b}\"\n"));
+                    self.host.borrow_mut().client_cmd(&format!("bind {} {}\n", quoted(&key), quoted(&b)));
                     let i = Self::find_key_by_name(&key);
                     if i != -1 {
                         self.bindings[i as usize] = Some(b.clone());

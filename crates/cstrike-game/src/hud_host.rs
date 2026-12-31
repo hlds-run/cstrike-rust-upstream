@@ -19,6 +19,7 @@ use gs_render::Renderer;
 use gs_sound::chan;
 
 use crate::audio::Audio;
+use crate::output::Output;
 
 /// Uploads HUD sprites and VGUI images through the renderer.
 pub(crate) struct Loader<'a> {
@@ -71,33 +72,27 @@ fn load_bmp8(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
     let info = &data[14..];
     let rd = |o: usize| info.get(o..o + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let (w, h) = (rd(4)?, rd(8)?);
-    let (wu, hu) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    let (width, height) = (u32::try_from(rd(4)?).ok()?, u32::try_from(rd(8)?).ok()?);
+    let (w, h) = (width as usize, height as usize);
     let pal = info.get(40..40 + 1024)?;
     let pixels = info.get(40 + 1024..)?;
-    let stride = if w % 4 == 0 { w } else { w + (w + 4) % 4 } as usize;
-    let mut out = vec![0u8; wu as usize * hu as usize * 4];
-    for y in 0..hu as usize {
-        let src = pixels.get((hu as usize - 1 - y) * stride..)?;
-        for x in 0..wu as usize {
-            let i = usize::from(*src.get(x)?) * 4;
-            let o = (y * wu as usize + x) * 4;
-            out[o..o + 4].copy_from_slice(&[pal[i + 2], pal[i + 1], pal[i], 255]);
+    let stride = w + w % 4;
+    // The last row there before room is made for what the header says of them all.
+    pixels.get(h.checked_sub(1)?.checked_mul(stride)?..)?.get(..w)?;
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in (0..h).rev() {
+        for &i in &pixels[y * stride..][..w] {
+            let i = usize::from(i) * 4;
+            out.extend_from_slice(&[pal[i + 2], pal[i + 1], pal[i], 255]);
         }
     }
-    Some((wu, hu, out))
+    Some((width, height, out))
 }
 
 /// The 2D screen with the engine scheme (`TrackerScheme.res`), the client scheme
 /// (`ClientScheme.res`) and the VGUI2 localization files (base game, GameUI, then the mod's),
 /// at the game language.
 pub fn new_screen(fs: &FileSystem) -> Screen {
-    let scheme = |file: &str| {
-        fs.read(file).map(|d| Scheme::parse(&String::from_utf8_lossy(&d))).unwrap_or_else(|e| {
-            log::warn!("{file}: {e}");
-            Scheme::default()
-        })
-    };
     let mut localize = Localize::default();
     for pattern in ["resource/valve_%language%.txt", "resource/gameui_%language%.txt", "resource/cstrike_%language%.txt"] {
         for file in fs.language_files(pattern) {
@@ -107,10 +102,22 @@ pub fn new_screen(fs: &FileSystem) -> Screen {
             }
         }
     }
-    let mut screen = Screen::new(scheme("resource/TrackerScheme.res"), localize);
+    let mut screen = Screen::new(engine_scheme(fs), localize);
     screen.set_language(fs.language().unwrap_or("english"));
-    screen.set_client_scheme(scheme("resource/ClientScheme.res"));
+    screen.set_client_scheme(scheme(fs, "resource/ClientScheme.res"));
     screen
+}
+
+/// The engine scheme (`TrackerScheme.res`).
+pub fn engine_scheme(fs: &FileSystem) -> Scheme {
+    scheme(fs, "resource/TrackerScheme.res")
+}
+
+fn scheme(fs: &FileSystem, file: &str) -> Scheme {
+    fs.read(file).map(|d| Scheme::parse(&String::from_utf8_lossy(&d))).unwrap_or_else(|e| {
+        log::warn!("{file}: {e}");
+        Scheme::default()
+    })
 }
 
 /// `TextMessageInit`: `titles.txt` through the game search path.
@@ -143,43 +150,23 @@ pub struct HudHost<'a> {
 }
 
 /// The plugins, with what their hooks' [`cs_plugin::Host`] borrows besides the HUD host's own
-/// parts.
+/// parts ([`Output::plugin_host`]).
 pub struct PluginLink<'a> {
     pub plugins: &'a mut cs_plugin::Plugins,
-    pub env: PluginEnv<'a>,
+    pub output: &'a Output,
+    pub commands: &'a std::cell::RefCell<Vec<String>>,
+    /// The local player's fights, for their HUD.
+    pub fights: &'a crate::fights::Fights,
+    /// What their simple hooks are told of.
+    pub news: &'a mut cs_plugin::News,
     /// The plugins' HUD was updated this frame (at its first extension layer).
     pub updated: bool,
-}
-
-/// The parts of a [`cs_plugin::Host`] the HUD host does not hold.
-#[derive(Clone, Copy)]
-pub struct PluginEnv<'a> {
-    pub window: &'a winit::window::Window,
-    pub gpu: &'a gs_render::Gpu,
-    /// The frames' format.
-    pub format: wgpu::TextureFormat,
-    pub commands: &'a std::cell::RefCell<Vec<String>>,
 }
 
 impl HudHost<'_> {
     /// The connected game server is on this machine or its local network (a LAN game).
     fn server_is_local(&self) -> bool {
         self.client.server_addr().is_some_and(|a| gs_common::net::is_local(std::net::IpAddr::V4(*a.ip())))
-    }
-}
-
-/// The plugins' [`cs_plugin::Host`] from the HUD host's parts and `env`.
-fn plugin_host<'a>(env: PluginEnv<'a>, fs: &'a FileSystem, console: &'a Console, screen: &'a Screen) -> cs_plugin::Host<'a> {
-    cs_plugin::Host {
-        window: env.window,
-        device: &env.gpu.device,
-        queue: &env.gpu.queue,
-        format: env.format,
-        fs,
-        size: (screen.width, screen.height),
-        cvars: &console.cvars,
-        localize: &screen.localize,
-        commands: env.commands,
     }
 }
 
@@ -193,17 +180,27 @@ impl HudEngine for HudHost<'_> {
             let key_for = |command: &str| (0..=255u8).find(|&k| self.console.bindings.get(k).eq_ignore_ascii_case(command)).map(gs_console::keys::key_name).unwrap_or_default();
             let ours = link.plugins.own_players();
             let alive = |entity: usize| hud.players.get(entity).is_some_and(|player| !player.dead);
+            let cd = &self.client.protocol().current_frame().clientdata;
+            let fights = link.fights;
+            // Watched in-eye, their health is the client data's (`UpdateClientData` fills it
+            // from the target).
+            let in_eye = usize::try_from(cd.iuser2()).ok().filter(|_| cd.iuser1() == 4 && cd.health() > 0.0);
+            let fight = |entity: usize| {
+                let fight = fights.with(entity);
+                if in_eye == Some(entity) { cs_plugin::Fight { health: Some(cd.health() as i32), ..fight } } else { fight }
+            };
             let inputs = cs_plugin::HudInputs {
-                weapons: self.client.protocol().current_frame().clientdata.weapons() as u32,
+                weapons: cd.weapons() as u32,
                 weapon: Some(self.client.sim()).filter(|s| s.valid && s.weapon > 0).map(|s| s.weapon),
                 key_for: &key_for,
                 chat: self.chat.filter(|c| c.is_open()).map(|c| (c.target().eq_ignore_ascii_case("say_team"), c.typed())),
                 server: self.client.server_addr(),
                 team: hud.view_state(&*self).local_team,
                 alive: &alive,
+                fight: &fight,
                 ours: &ours,
             };
-            link.plugins.update_hud(&plugin_host(link.env, self.fs, self.console, self.screen), hud, &*self, &inputs);
+            link.plugins.update_hud(&link.output.plugin_host(self.fs, self.console, &self.screen.localize, link.commands), hud, &*self, &inputs);
             link.updated = true;
         }
         link.plugins.draw_hud(self.renderer, self.screen, layer);
@@ -212,6 +209,10 @@ impl HudEngine for HudHost<'_> {
 
     fn text_boxes(&self) -> Vec<[i32; 4]> {
         self.plugins.as_ref().map(|link| link.plugins.hud_boxes()).unwrap_or_default()
+    }
+
+    fn passing_boxes(&self) -> Vec<[i32; 4]> {
+        self.plugins.as_ref().map(|link| link.plugins.passing_hud_boxes()).unwrap_or_default()
     }
 
     fn replaces(&self, element: cs_client::hud::HudElement) -> bool {
@@ -230,6 +231,7 @@ impl HudEngine for HudHost<'_> {
 
     fn chat_line(&mut self, print: &cs_client::hud::ChatPrint) {
         if let Some(link) = self.plugins.as_mut() {
+            link.news.chat(print);
             link.plugins.chat_line(print);
         }
     }
@@ -243,7 +245,7 @@ impl HudEngine for HudHost<'_> {
     /// The plugin's commands run with the console's, after the input.
     fn menu_input(&mut self, element: cs_client::hud::HudElement, input: cs_client::hud::MenuInput) -> cs_client::hud::MenuAction {
         let Some(link) = self.plugins.take() else { return cs_client::hud::MenuAction::Stay };
-        let action = link.plugins.menu_input(&plugin_host(link.env, self.fs, self.console, self.screen), element, &input);
+        let action = link.plugins.menu_input(&link.output.plugin_host(self.fs, self.console, &self.screen.localize, link.commands), element, &input);
         self.plugins = Some(link);
         action
     }
@@ -280,6 +282,13 @@ impl HudEngine for HudHost<'_> {
 
     fn console_print(&mut self, text: &str) {
         crate::notify::con_printf(text.trim_start_matches('\u{1}'));
+    }
+
+    /// (Asked many times a frame: found without reading every player's info.)
+    fn local_player(&self) -> Option<i32> {
+        let slot = self.client.protocol().playernum;
+        let named = self.client.level().players.get(usize::from(slot)).is_some_and(|p| !p.name.is_empty());
+        (named && slot < self.client.protocol().maxclients).then_some(i32::from(slot) + 1)
     }
 
     fn player_info(&self, index: i32) -> Option<PlayerInfo> {
@@ -451,7 +460,6 @@ impl HudEngine for HudHost<'_> {
     /// `pfnFilteredClientCmd`: `CL_FilteredCmdAllowed`, then the filtered buffer.
     fn filtered_client_cmd(&mut self, text: &str) {
         let policy = gs_console::stufftext::StuffPolicy {
-            single_player: self.client.protocol().maxclients == 1 && !self.client.demo_playing(),
             filter: self.console.cvars.value("cl_filterstuffcmd") > 0.0,
             ..Default::default()
         };

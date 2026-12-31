@@ -33,6 +33,8 @@ pub struct BrushModel {
     pub maxs: [f32; 3],
     /// First render node (`hulls[0].firstclipnode`).
     pub head_node: i32,
+    /// Its faces: the first and how many.
+    faces: (usize, usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,6 +137,7 @@ impl World {
                 mins: m.mins.map(|v| v - 1.0),
                 maxs: m.maxs.map(|v| v + 1.0),
                 head_node: m.head_nodes[0],
+                faces: (usize::try_from(m.first_face).unwrap_or(0), usize::try_from(m.num_faces).unwrap_or(0)),
             })
             .collect();
         let nodes = bsp
@@ -202,6 +205,7 @@ impl World {
                 mins,
                 maxs,
                 head_node: heads[0],
+                faces: (0, 0),
             })
             .collect();
         Self {
@@ -232,6 +236,20 @@ impl World {
             clip_mins: mins,
             clip_maxs: maxs,
         })
+    }
+
+    /// The texture most of brush model `model`'s surface has (a door's: what it is made of).
+    pub fn model_texture(&self, model: usize) -> Option<&str> {
+        let (first, count) = self.models.get(model)?.faces;
+        let faces = self.faces.get(first..first.checked_add(count)?)?;
+        let mut areas = vec![0i64; self.textures.len()];
+        for face in faces {
+            if let Some(area) = face.texture.and_then(|t| areas.get_mut(t)) {
+                *area += i64::from(face.extents[0]) * i64::from(face.extents[1]);
+            }
+        }
+        let largest = faces.iter().filter_map(|f| f.texture).max_by_key(|&t| areas.get(t))?;
+        self.textures.get(largest).map(String::as_str)
     }
 
     /// Texture name of face `face` (`""` when missing).

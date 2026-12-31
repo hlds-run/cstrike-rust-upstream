@@ -348,7 +348,7 @@ impl Description {
                     None => "0.0".to_owned(),
                 },
             };
-            let cmd = if o.set_info { format!("setinfo {} \"{}\"\n", o.cvar, value) } else { format!("{} \"{}\"\n", o.cvar, value) };
+            let cmd = format!("{}{} {}\n", if o.set_info { "setinfo " } else { "" }, o.cvar, gs_common::token::quoted(&value));
             h.client_cmd(&cmd);
         }
     }

@@ -2,6 +2,42 @@
 //! and key and text events on their way to the console, GameUI and the client.
 
 use super::*;
+use crate::mouse_parms::MouseParms;
+
+/// How often client.dll re-reads `m_rawinput` (seconds of `realtime`).
+const RAW_INPUT_CHECK: f64 = 1.0;
+
+/// The OS cursor and the window's hold on it.
+pub(super) struct Mouse {
+    /// A transparent cursor: `SDL_ShowCursor(0)` while the grab still lets it move.
+    blank: Option<CustomCursor>,
+    /// The OS cursor is hidden and grabbed: the window is active and no popup takes mouse input;
+    /// whether the grab is SDL's relative mode (`m_rawinput != 0` when it was taken).
+    pub grabbed: bool,
+    relative: bool,
+    /// client.dll `m_bRawInput` and the realtime it was last re-read from `m_rawinput`.
+    raw_input: bool,
+    raw_input_checked: f64,
+    /// Window cursor position in pixels.
+    pub cursor: (i32, i32),
+    /// client.dll's Windows mouse parameters (the acceleration `IN_ActivateMouse` forces).
+    pub parms: MouseParms,
+}
+
+impl Mouse {
+    pub(super) fn new(blank: Option<CustomCursor>, parms: MouseParms) -> Mouse {
+        Mouse { blank, grabbed: false, relative: false, raw_input: false, raw_input_checked: 0.0, cursor: (0, 0), parms }
+    }
+
+    /// client.dll `m_bRawInput` at `now`, re-read from `m_rawinput` at most once a second.
+    fn raw_input(&mut self, now: f64, m_rawinput: impl FnOnce() -> bool) -> bool {
+        if now - self.raw_input_checked >= RAW_INPUT_CHECK || now < self.raw_input_checked {
+            self.raw_input_checked = now;
+            self.raw_input = m_rawinput();
+        }
+        self.raw_input
+    }
+}
 
 impl Running {
     /// The SDL cursor and window grab (`BaseUISurface::SetCursor`); `mouseactive` is separate.
@@ -9,7 +45,7 @@ impl Running {
     /// only); without it the cursor is hidden but moves inside the client area
     /// (`SDL_ShowCursor(0)` + `SDL_SetWindowGrab`) and is warped to the centre.
     pub(super) fn os_grab(&mut self, grab: bool) {
-        if grab && self.hidden {
+        if grab && self.output.hidden {
             return;
         }
         let relative = self.console.cvars.value("m_rawinput") != 0.0;
@@ -19,42 +55,35 @@ impl Running {
         // another window: the taskbar button the window was just restored from, which a click
         // (a shot) then presses, minimising the window again.
         if grab {
-            self.center_cursor();
+            self.output.center_cursor();
         }
+        let window = &self.output.window;
         let result = if !grab {
-            self.window.set_cursor_grab(CursorGrabMode::None)
+            window.set_cursor_grab(CursorGrabMode::None)
         } else if relative {
-            self.window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
+            window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
         } else if self.console.cvars.value("cl_mousegrab") != 0.0 {
             // SDL_SetWindowGrab only with cl_mousegrab (vgui-surface.md §7.1).
-            self.window.set_cursor_grab(CursorGrabMode::Confined)
+            window.set_cursor_grab(CursorGrabMode::Confined)
         } else {
-            self.window.set_cursor_grab(CursorGrabMode::None)
+            window.set_cursor_grab(CursorGrabMode::None)
         };
         if let Err(err) = result {
             log::warn!("cursor grab: {err}");
         }
         // winit pins a hidden grabbed cursor to one pixel; a transparent one keeps moving.
-        match &self.blank_cursor {
+        match &self.mouse.blank {
             Some(blank) if grab && !relative => {
-                self.window.set_cursor(blank.clone());
-                self.window.set_cursor_visible(true);
+                window.set_cursor(blank.clone());
+                window.set_cursor_visible(true);
             }
             _ => {
-                self.window.set_cursor(CursorIcon::Default);
-                self.window.set_cursor_visible(!grab);
+                window.set_cursor(CursorIcon::Default);
+                window.set_cursor_visible(!grab);
             }
         }
-        self.grabbed = grab;
-        self.relative_grab = relative;
-    }
-
-    /// `SetCursorPos(window centre)` (`IN_ResetMouse`, `SDL_WarpMouseInWindow(ww/2, wh/2)`).
-    pub(super) fn center_cursor(&self) {
-        let size = self.window.inner_size();
-        if let Err(err) = self.window.set_cursor_position(winit::dpi::PhysicalPosition::new(size.width / 2, size.height / 2)) {
-            log::warn!("cursor warp: {err}");
-        }
+        self.mouse.grabbed = grab;
+        self.mouse.relative = relative;
     }
 
     /// `vgui2::surface()->IsCursorVisible()`: a popup takes mouse input (or a plugin does).
@@ -62,13 +91,9 @@ impl Running {
         self.hud.cursor_visible() || self.gameui.is_game_ui_active() || self.plugins.wants_cursor(self.chat.is_open())
     }
 
-    /// client.dll `m_bRawInput`, re-read from `m_rawinput` at most once a second.
+    /// client.dll `m_bRawInput`.
     pub(super) fn raw_input(&mut self) -> bool {
-        if self.realtime - self.raw_input_checked >= 1.0 || self.realtime < self.raw_input_checked {
-            self.raw_input_checked = self.realtime;
-            self.raw_input = self.console.cvars.value("m_rawinput") != 0.0;
-        }
-        self.raw_input
+        self.mouse.raw_input(self.clock.realtime, || self.console.cvars.value("m_rawinput") != 0.0)
     }
 
     /// `CalculateMouseVisible` with the window's focus: the cursor hides and the window grabs it
@@ -79,10 +104,11 @@ impl Running {
     /// the cursor to the minimised window's off-screen rect, which winit keeps after the restore,
     /// so the grab waits for the window to come back.
     pub(super) fn sync_menu_cursor(&mut self) {
-        let grab = self.input.mouse_active && !self.vgui_cursor_visible() && self.window.has_focus() && self.window.is_minimized() != Some(true);
+        let window = &self.output.window;
+        let grab = self.input.mouse_active && !self.vgui_cursor_visible() && window.has_focus() && window.is_minimized() != Some(true);
         // SetCursor also switches SDL's relative mode when m_rawinput changed.
         let relative = self.console.cvars.value("m_rawinput") != 0.0;
-        if grab != self.grabbed || grab && relative != self.relative_grab {
+        if grab != self.mouse.grabbed || grab && relative != self.mouse.relative {
             self.os_grab(grab);
         }
     }
@@ -90,7 +116,7 @@ impl Running {
     /// `--click`: the window's cursor-move and mouse-button paths for a scripted action
     /// (vgui2 sees the event first; the client menu only while GameUI is hidden).
     pub(super) fn scripted_mouse(&mut self, x: i32, y: i32, button: ScriptedMouse) {
-        self.cursor = (x, y);
+        self.mouse.cursor = (x, y);
         self.hud.set_cursor(x, y);
         self.gameui.ui.cursor_moved(x, y);
         if button == ScriptedMouse::Move {
@@ -114,25 +140,6 @@ impl Running {
         }
     }
 
-    /// The fullscreen FBO keeps the mode's shape (letterboxed) unless stretched by
-    /// `-stretchaspect` or `vid_stretch`.
-    pub(super) fn keep_aspect(&self) -> bool {
-        !self.stretch_aspect && self.console.cvars.value("vid_stretch") == 0.0
-    }
-
-    /// The fullscreen cursor mapping (gameui-engine.md §9.2): window pixels to mode pixels,
-    /// then through the letterbox scale; windowed it is the identity.
-    pub(super) fn window_to_vid(&self, x: i32, y: i32) -> (i32, i32) {
-        if self.video.windowed {
-            return (x, y);
-        }
-        let (mw, mh) = (self.vid.0 as i32, self.vid.1 as i32);
-        let fx = (mw as f32 / self.config.width as f32 * x as f32) as i32;
-        let fy = (mh as f32 / self.config.height as f32 * y as f32) as i32;
-        let (sx, sy) = self.letterbox_scale;
-        (((sx - 1.0) * (fx - mw / 2) as f32 + fx as f32) as i32, ((sy - 1.0) * (fy - mh / 2) as f32 + fy as f32) as i32)
-    }
-
     /// `CGame::AppActivate`: activation runs ClearIOStates (every key released, the swallow
     /// marks cleared, IN_ClearStates); the client's mouse is activated or deactivated only while
     /// GameUI is hidden.
@@ -147,14 +154,14 @@ impl Running {
             self.input.clear_mouse();
             if !game_ui {
                 self.input.mouse_active = true;
-                self.mouse_parms.activate();
+                self.mouse.parms.activate();
             }
-        } else if !game_ui && !self.hidden {
+        } else if !game_ui && !self.output.hidden {
             self.input.mouse_active = false;
-            self.mouse_parms.deactivate();
+            self.mouse.parms.deactivate();
         }
-        self.active_app = active || self.hidden;
-        if !active && self.grabbed {
+        self.active_app = active || self.output.hidden;
+        if !active && self.mouse.grabbed {
             self.os_grab(false);
         }
         if let Some(audio) = &mut self.audio {
@@ -166,10 +173,10 @@ impl Running {
     /// application and coming back (Windows gives the focus back to the page) show only in the
     /// foreground window.
     pub(super) fn poll_page_focus(&mut self) {
-        if self.hidden || !self.engine.motd.shows_pages() {
+        if self.output.hidden || !self.engine.motd.shows_pages() {
             return;
         }
-        let front = crate::ffi::is_foreground(&self.window);
+        let front = crate::ffi::is_foreground(&self.output.window);
         if self.page_focus && !front {
             self.page_focus = false;
             self.app_activate(false);
@@ -293,5 +300,20 @@ impl Running {
     pub(super) fn on_game_ui_activated(&mut self) {
         let (hud, mut eng) = self.hud_host();
         hud.score(false, &mut eng);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m_rawinput_is_read_once_a_second_and_when_the_clock_goes_back() {
+        let mut mouse = Mouse::new(None, MouseParms::startup(false));
+        assert!(!mouse.raw_input(0.5, || true), "off until first read");
+        assert!(mouse.raw_input(1.0, || true));
+        assert!(mouse.raw_input(1.9, || false), "not read again within the second");
+        assert!(!mouse.raw_input(2.0, || false));
+        assert!(mouse.raw_input(1.5, || true));
     }
 }

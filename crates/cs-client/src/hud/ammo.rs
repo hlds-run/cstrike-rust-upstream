@@ -193,6 +193,12 @@ impl Ammo {
         self.weapons.get(id).and_then(Option::as_ref)
     }
 
+    /// Weapon `id`, or the current one: its name, its clip and its primary ammo in reserve.
+    pub(super) fn named(&self, id: Option<i32>) -> Option<(&str, i32, i32)> {
+        let w = self.weapon(id.map_or(self.current, |id| usize::try_from(id).ok())?)?;
+        Some((&w.name, w.clip, self.count(w.ammo_type)))
+    }
+
     fn count(&self, ammo_type: i32) -> i32 {
         usize::try_from(ammo_type).ok().and_then(|t| self.ammo.get(t)).copied().unwrap_or(0)
     }
@@ -581,7 +587,9 @@ impl Ammo {
             self.draw_crosshair(hud, id, eng);
         }
         self.draw_list(eng);
-        self.draw_history(hud, eng);
+        if !eng.replaces(HudElement::PickupHistory) {
+            self.draw_history(hud, eng);
+        }
         if eng.replaces(HudElement::Ammo) {
             return;
         }

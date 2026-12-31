@@ -1,7 +1,80 @@
 //! Win32 and COM calls: the system mouse parameters client.dll sets itself (`SystemParametersInfoA`,
-//! `SPI_GETMOUSE` / `SPI_SETMOUSE`), the foreground window, and the MOTD page's WebView2 lockdown.
+//! `SPI_GETMOUSE` / `SPI_SETMOUSE`), the foreground window, and the MOTD page's WebView2 lockdown;
+//! and the plugins' libraries.
 
 #![allow(unsafe_code)]
+
+use std::path::Path;
+
+/// What makes a plugin's file its plugin (`cstrike_engine::plugin!`).
+type LoadPlugin = fn() -> Result<Box<dyn cs_plugin::Plugin>, String>;
+
+/// Loads the library at `path`, for good, and gives the function that makes its plugin and where
+/// the system has the library ([`library_of`]). The file has been checked
+/// ([`cs_plugin_file::PluginFile`]) and the player lets it run.
+pub fn load_plugin(path: &Path) -> Result<(LoadPlugin, usize), String> {
+    let failed = |e: libloading::Error| match std::io::Error::last_os_error().raw_os_error() {
+        // ERROR_PROC_NOT_FOUND: the engine's library has not what it asks for.
+        Some(127) if cfg!(windows) => cs_plugin_file::Refusal::OtherBuild.to_string(),
+        _ => std::error::Error::source(&e).map_or_else(|| e.to_string(), |s| s.to_string()),
+    };
+    // SAFETY: the code of a library the player lets run runs here as this program's own. It is
+    // looked for in its own folder, the program's and the system's, not in the current one.
+    #[cfg(windows)]
+    let library = unsafe {
+        use libloading::os::windows::{LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library};
+        Library::load_with_flags(path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+    }
+    .map_err(failed)?;
+    // SAFETY: as above; every name it asks for is looked up before any of it runs.
+    #[cfg(not(windows))]
+    let library = unsafe {
+        use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+        Library::open(Some(path), RTLD_NOW | RTLD_LOCAL)
+    }
+    .map_err(failed)?;
+    // SAFETY: the name is `plugin!`'s, of this type; the file says it is made for this very build
+    // of the engine, whose library it takes its types from.
+    let load = unsafe { library.get::<LoadPlugin>(b"cstrike_plugin_load\0") }.map(|f| *f).map_err(|_| cs_plugin_file::Refusal::NotAPlugin.to_string())?;
+    // Its code stays for as long as the program does.
+    std::mem::forget(library);
+    Ok((load, library_of(load as *const core::ffi::c_void).unwrap_or_default()))
+}
+
+/// The library or program with the code or data at `address`: where the system has it.
+#[cfg(windows)]
+pub fn library_of(address: *const core::ffi::c_void) -> Option<usize> {
+    /// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS`, and `…_UNCHANGED_REFCOUNT`.
+    const FLAGS: u32 = 4 | 2;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(flags: u32, address: *const core::ffi::c_void, module: *mut usize) -> i32;
+    }
+    let mut module = 0;
+    // SAFETY: with these flags the address is only looked up, whatever it is, and the handle
+    // written to `module` is not counted.
+    let found = unsafe { GetModuleHandleExW(FLAGS, address, &mut module) } != 0;
+    found.then_some(module)
+}
+
+#[cfg(not(windows))]
+pub fn library_of(address: *const core::ffi::c_void) -> Option<usize> {
+    /// `Dl_info`.
+    #[repr(C)]
+    struct Info {
+        name: *const core::ffi::c_char,
+        base: *const core::ffi::c_void,
+        symbol: *const core::ffi::c_char,
+        at: *const core::ffi::c_void,
+    }
+    unsafe extern "C" {
+        fn dladdr(address: *const core::ffi::c_void, info: *mut Info) -> core::ffi::c_int;
+    }
+    let mut info = Info { name: std::ptr::null(), base: std::ptr::null(), symbol: std::ptr::null(), at: std::ptr::null() };
+    // SAFETY: the address is only looked up, whatever it is; what is found is written to `info`.
+    let found = unsafe { dladdr(address, &mut info) } != 0;
+    found.then_some(info.base as usize)
+}
 
 /// `SPI_GETMOUSE`: the two acceleration thresholds and the acceleration level.
 #[cfg(windows)]

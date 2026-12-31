@@ -4,10 +4,14 @@
 //! `cstrike_downloads`, `cstrike`, `valve`. Game-relative paths use `/` or `\` and are
 //! matched case-insensitively, like the original engine on every platform.
 
-use std::collections::HashMap;
+mod untrusted;
+
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+
+pub use untrusted::downloadable;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
@@ -15,6 +19,8 @@ pub enum FsError {
     NotFound(String),
     #[error("invalid game path {0:?}")]
     InvalidPath(String),
+    #[error("{0}: servers sent more than {n} GB since the game started, no more is kept", n = MAX_DOWNLOADED >> 30)]
+    TooMuch(String),
     #[error("reading {path}: {source}")]
     Io {
         path: PathBuf,
@@ -26,6 +32,8 @@ pub enum FsError {
 /// Environment variable overriding the Half-Life install directory.
 pub const BASEDIR_ENV: &str = "GS_BASEDIR";
 const STEAM_DEFAULT: &str = "C:/Program Files (x86)/Steam/steamapps/common/Half-Life";
+/// The most bytes of servers' files kept in one run of the game: a server cannot fill the disk.
+const MAX_DOWNLOADED: u64 = 4 << 30;
 
 /// Half-Life install directory: `$GS_BASEDIR`, else Steam's default location if present.
 pub fn default_base_dir() -> Option<PathBuf> {
@@ -190,9 +198,20 @@ pub struct FileSystem {
     base_dir: Option<PathBuf>,
     /// The Steam language when it is not English.
     language: Option<String>,
-    /// Files read in place of the game's (a plugin's), by lower-case `/`-separated game path;
-    /// shared by every clone. Not in the original.
-    overlay: Arc<RwLock<HashMap<String, Arc<[u8]>>>>,
+    /// Files read in place of the game's (plugins'), the later over the earlier; shared by every
+    /// clone. Not in the original.
+    overlay: Arc<RwLock<Vec<Overlaid>>>,
+    /// Bytes of servers' files written so far ([`MAX_DOWNLOADED`]).
+    downloaded: Arc<AtomicU64>,
+}
+
+/// A file read in place of the game's: whose it is, its lower-case `/`-separated game path and
+/// its bytes.
+#[derive(Debug)]
+struct Overlaid {
+    owner: u32,
+    key: String,
+    data: Arc<[u8]>,
 }
 
 /// The overlay's key for a game path.
@@ -202,7 +221,7 @@ fn overlay_key(game_path: &str) -> Option<String> {
 
 impl FileSystem {
     pub fn new(search: Vec<SearchPath>) -> Self {
-        Self { search: Arc::new(RwLock::new(search)), base_dir: None, language: None, overlay: Arc::default() }
+        Self { search: Arc::new(RwLock::new(search)), base_dir: None, language: None, overlay: Arc::default(), downloaded: Arc::default() }
     }
 
     pub fn from_layout(layout: &GameLayout) -> Self {
@@ -211,20 +230,33 @@ impl FileSystem {
             base_dir: Some(layout.base_dir.clone()),
             language: layout.localized().then(|| layout.language.clone()),
             overlay: Arc::default(),
+            downloaded: Arc::default(),
         }
     }
 
-    /// A file [`FileSystem::read`] gives in place of the game's at `game_path` (a plugin's: a
-    /// scheme, an image). Not in the original.
-    pub fn put_overlay(&self, game_path: &str, data: Vec<u8>) {
+    /// A file [`FileSystem::read`] gives in place of the game's at `game_path` (plugin `owner`'s:
+    /// a scheme, an image), until [`FileSystem::drop_overlay`]. Not in the original.
+    pub fn put_overlay(&self, owner: u32, game_path: &str, data: Vec<u8>) {
         if let Some(key) = overlay_key(game_path) {
-            self.overlay.write().unwrap_or_else(PoisonError::into_inner).insert(key, data.into());
+            self.overlay.write().unwrap_or_else(PoisonError::into_inner).push(Overlaid { owner, key, data: data.into() });
         }
+    }
+
+    /// Plugin `owner`'s files are in the place of the game's no more; whether it had any.
+    pub fn drop_overlay(&self, owner: u32) -> bool {
+        let mut overlay = self.overlay.write().unwrap_or_else(PoisonError::into_inner);
+        let before = overlay.len();
+        overlay.retain(|o| o.owner != owner);
+        overlay.len() != before
     }
 
     fn overlaid(&self, game_path: &str) -> Option<Arc<[u8]>> {
+        let overlay = self.overlay.read().unwrap_or_else(PoisonError::into_inner);
+        if overlay.is_empty() {
+            return None;
+        }
         let key = overlay_key(game_path)?;
-        self.overlay.read().unwrap_or_else(PoisonError::into_inner).get(&key).cloned()
+        overlay.iter().rfind(|o| o.key == key).map(|o| Arc::clone(&o.data))
     }
 
     /// The game language when it is not English (`ISteamApps::GetCurrentGameLanguage`).
@@ -257,9 +289,10 @@ impl FileSystem {
 
     /// `COM_AddDefaultDir` → `FileSystem_AddFallbackGameDir`: `<dir>_<language>` (not English)
     /// and `<dir>` under the install directory appended as writable `GAME` paths. The original
-    /// mounts the server's string unchecked; empty names, `..`, `/`, `\` and `:` are refused.
+    /// mounts the server's string unchecked; here a mod's plain name is taken, and not the
+    /// downloads folder's, which would be read as the game's own.
     pub fn add_fallback_game_dir(&self, dir: &str) -> bool {
-        let valid = !dir.is_empty() && !dir.contains("..") && !dir.contains(['/', '\\', ':']);
+        let valid = !dir.is_empty() && dir.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) && !dir.to_ascii_lowercase().ends_with("_downloads");
         let Some(base) = self.base_dir.as_ref().filter(|_| valid) else { return false };
         let mut search = self.search.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(lang) = &self.language {
@@ -291,10 +324,13 @@ impl FileSystem {
         game(true).or_else(|| game(false)).map(|p| p.dir.clone())
     }
 
-    /// Absolute path of the highest-priority file matching `game_path`, optionally restricted to one path ID.
+    /// Absolute path of the highest-priority file matching `game_path`, optionally restricted to
+    /// one path ID. The downloads folder gives only what a server may put there (or the player's
+    /// demos): a menu or a config someone else's client let in is passed over.
     pub fn resolve_in(&self, game_path: &str, id: Option<PathId>) -> Result<PathBuf, FsError> {
         let parts = split_game_path(game_path)?;
-        self.find_in(&parts, id).ok_or_else(|| FsError::NotFound(game_path.to_owned()))
+        let trusted = |sp: &SearchPath| sp.id != PathId::GameDownload || untrusted::in_downloads(&parts);
+        self.find_in(&parts, id, trusted).ok_or_else(|| FsError::NotFound(game_path.to_owned()))
     }
 
     /// [`FileSystem::resolve_in`] as FileSystem_Stdio resolves, `..` walking out of the search
@@ -302,11 +338,11 @@ impl FileSystem {
     /// consistency check, which keeps what it answers for inside the install directory.
     pub fn resolve_with_parents(&self, game_path: &str, id: Option<PathId>) -> Result<PathBuf, FsError> {
         let parts = split_path(game_path)?;
-        self.find_in(&parts, id).ok_or_else(|| FsError::NotFound(game_path.to_owned()))
+        self.find_in(&parts, id, |_| true).ok_or_else(|| FsError::NotFound(game_path.to_owned()))
     }
 
-    fn find_in(&self, parts: &[&str], id: Option<PathId>) -> Option<PathBuf> {
-        self.paths().iter().filter(|sp| id.is_none_or(|id| sp.id == id)).find_map(|sp| find_case_insensitive(&sp.dir, parts))
+    fn find_in(&self, parts: &[&str], id: Option<PathId>, from: impl Fn(&SearchPath) -> bool) -> Option<PathBuf> {
+        self.paths().iter().filter(|sp| id.is_none_or(|id| sp.id == id) && from(sp)).find_map(|sp| find_case_insensitive(&sp.dir, parts))
     }
 
     pub fn resolve(&self, game_path: &str) -> Result<PathBuf, FsError> {
@@ -328,20 +364,43 @@ impl FileSystem {
     }
 
     /// The path `game_path` gets in the first writable search path with `id` (`FS_OpenPathID`
-    /// for writing), with its directories created.
+    /// for writing), with its directories created. Not in the original: only the game's data
+    /// formats, by the name as it is written, whatever made it up.
     pub fn write_path(&self, game_path: &str, id: PathId) -> Result<PathBuf, FsError> {
         let parts = split_game_path(game_path)?;
-        let root = self
-            .paths()
-            .iter()
-            .find(|sp| sp.id == id && sp.writable)
-            .map(|sp| sp.dir.clone())
-            .ok_or_else(|| FsError::NotFound(format!("writable {id:?} path for {game_path}")))?;
-        let path = parts.iter().fold(root, |p, part| p.join(part));
+        let allowed = if id == PathId::GameDownload { untrusted::in_downloads(&parts) } else { untrusted::writable(&parts) };
+        if !allowed {
+            return Err(FsError::InvalidPath(game_path.to_owned()));
+        }
+        let path = parts.iter().fold(self.writable_root(id, game_path)?, |p, part| p.join(part));
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|source| FsError::Io { path: path.clone(), source })?;
         }
         Ok(path)
+    }
+
+    /// The folder `dir` of the first writable search path with `id`, made if it is missing.
+    pub fn write_dir(&self, dir: &str, id: PathId) -> Result<PathBuf, FsError> {
+        let path = split_game_path(dir)?.iter().fold(self.writable_root(id, dir)?, |p, part| p.join(part));
+        fs::create_dir_all(&path).map_err(|source| FsError::Io { path: path.clone(), source })?;
+        Ok(path)
+    }
+
+    fn writable_root(&self, id: PathId, for_path: &str) -> Result<PathBuf, FsError> {
+        let root = self.paths().iter().find(|sp| sp.id == id && sp.writable).map(|sp| sp.dir.clone());
+        root.ok_or_else(|| FsError::NotFound(format!("writable {id:?} path for {for_path}")))
+    }
+
+    /// A server's file kept in the downloads folder: the one way it gets on the disk, by the
+    /// same whole name it is judged by ([`downloadable`]).
+    pub fn save_download(&self, name: &str, data: &[u8]) -> Result<PathBuf, FsError> {
+        if !downloadable(name) {
+            return Err(FsError::InvalidPath(name.to_owned()));
+        }
+        if self.downloaded.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64 > MAX_DOWNLOADED {
+            return Err(FsError::TooMuch(name.to_owned()));
+        }
+        self.write(name, PathId::GameDownload, data)
     }
 
     /// Writes into the first writable search path with `id`, creating directories as needed.
@@ -370,7 +429,7 @@ impl FileSystem {
                 let matches = Path::new(&name)
                     .extension()
                     .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(ext));
-                if matches && entry.path().is_file() {
+                if matches && listed(sp, &parts, &name) && entry.path().is_file() {
                     let mut game_path = parts.join("/");
                     if !game_path.is_empty() {
                         game_path.push('/');
@@ -398,8 +457,9 @@ impl FileSystem {
             let Ok(entries) = fs::read_dir(&abs) else { continue };
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if wildcard_match(wild, &name) {
-                    out.push((name, entry.path().is_dir()));
+                let is_dir = entry.path().is_dir();
+                if wildcard_match(wild, &name) && (is_dir || listed(sp, dir, &name)) {
+                    out.push((name, is_dir));
                 }
             }
         }
@@ -411,6 +471,12 @@ impl FileSystem {
     pub fn remove(&self, game_path: &str, id: Option<PathId>) -> bool {
         self.resolve_in(game_path, id).is_ok_and(|p| fs::remove_file(p).is_ok())
     }
+}
+
+/// Whether a listing of `dir` in `sp` shows the file `name`: in the downloads folder, only what
+/// a read of it would give.
+fn listed(sp: &SearchPath, dir: &[&str], name: &str) -> bool {
+    sp.id != PathId::GameDownload || untrusted::in_downloads(&[dir, &[name]].concat())
 }
 
 /// Win32 wildcard match (`*`, `?`), case-insensitive; `*.*` matches every name.
@@ -443,8 +509,8 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
 /// The components of a relative game path (a name the game or a server gives). Not in the
 /// original: no `..` (FileSystem_Stdio joins each search path and the name, so a server's
 /// precache, sound or demo name could reach any file on the disk) and no Windows device names
-/// (opening `sound/com1.wav` opens a serial port, which can block the game); absolute paths and
-/// drive letters are refused, as in the original.
+/// (opening `sound/com1.wav` opens a serial port, which can block the game); drive letters are
+/// refused, as in the original.
 fn split_game_path(game_path: &str) -> Result<Vec<&str>, FsError> {
     let parts = split_path(game_path)?;
     if parts.contains(&"..") {
@@ -453,20 +519,23 @@ fn split_game_path(game_path: &str) -> Result<Vec<&str>, FsError> {
     Ok(parts)
 }
 
-/// The components of a relative path, `..` kept (see [`FileSystem::resolve_with_parents`]).
+/// The components of a relative path, `..` kept (see [`FileSystem::resolve_with_parents`]). A
+/// leading slash is only that: FileSystem_Stdio puts the name after each search path
+/// (`cs_747`'s hostages are `/models/hostage.mdl`).
 fn split_path(game_path: &str) -> Result<Vec<&str>, FsError> {
     let parts: Vec<&str> = game_path.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
-    if game_path.contains(':') || game_path.starts_with(['/', '\\']) || parts.iter().any(|p| is_device_name(p)) {
+    if game_path.contains(':') || parts.iter().any(|p| is_device_name(p)) {
         return Err(FsError::InvalidPath(game_path.to_owned()));
     }
     Ok(parts)
 }
 
-/// Whether path component `part` names a Windows device (`con`, `nul`, `com1`, …, with or
-/// without an extension, any case, trailing spaces ignored).
+/// Whether path component `part` names a Windows device (`con`, `nul`, `com1`, `com¹`, …, with
+/// or without an extension, any case, trailing spaces ignored).
 pub fn is_device_name(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_lowercase();
-    let numbered = stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.as_bytes()[3].is_ascii_digit();
+    let number = stem.strip_prefix("com").or_else(|| stem.strip_prefix("lpt"));
+    let numbered = number.is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}"));
     numbered || matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" | "clock$")
 }
 
@@ -500,9 +569,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_absolute_paths() {
-        for bad in ["/etc/passwd", "c:/windows", "\\x"] {
+    fn a_leading_slash_stays_in_the_search_paths_and_drives_are_refused() {
+        for bad in ["c:/windows", "/c:/windows", "/../x", "\\..\\x"] {
             assert!(matches!(split_game_path(bad), Err(FsError::InvalidPath(_))), "{bad}");
+        }
+        for slashed in ["/models/hostage.mdl", "\\models\\hostage.mdl", "//models/hostage.mdl"] {
+            assert_eq!(split_game_path(slashed).ok(), Some(vec!["models", "hostage.mdl"]), "{slashed}");
         }
     }
 
@@ -559,8 +631,49 @@ mod tests {
         let listed = fs_.list("maps", "bsp").unwrap_or_default();
         assert_eq!(listed, vec!["maps/A.bsp".to_owned(), "maps/b.bsp".to_owned()]);
         assert_eq!(fs_.resolve_in("maps/a.bsp", Some(PathId::Game)).ok(), Some(low.join("maps").join("a.bsp")));
-        let written = fs_.write("maps/new.bsp", PathId::GameDownload, b"dl").ok();
+        let written = fs_.save_download("maps/new.bsp", b"dl").ok();
         assert_eq!(written, Some(high.join("maps").join("new.bsp")));
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn what_a_server_may_not_send_is_not_read_from_the_downloads_either() {
+        let tmp = std::env::temp_dir().join(format!("gs-fs-untrusted-{}", std::process::id()));
+        for dir in ["cstrike", "cstrike_downloads/resource", "cstrike_downloads/maps", "cstrike_downloads/routes", "valve/resource"] {
+            fs::create_dir_all(tmp.join(dir)).unwrap();
+        }
+        for file in ["resource/GameMenu.res", "commandmenu.txt", "autoexec.cfg", "maps/x.bsp", "maps/x.dll", "routes/run.dem"] {
+            fs::write(tmp.join("cstrike_downloads").join(file), b"a server's").unwrap();
+        }
+        fs::write(tmp.join("valve/resource/GameMenu.res"), b"the game's").unwrap();
+        let fs_ = FileSystem::from_layout(&GameLayout::new(&tmp, "cstrike"));
+        assert_eq!(fs_.read("resource/GameMenu.res").unwrap(), b"the game's");
+        for planted in ["commandmenu.txt", "autoexec.cfg", "maps/x.dll"] {
+            assert!(!fs_.exists(planted), "{planted}");
+        }
+        assert!(fs_.exists("maps/x.bsp") && fs_.exists("routes/run.dem"));
+        assert_eq!(fs_.list("maps", "dll").unwrap(), Vec::<String>::new());
+        assert_eq!(fs_.find("maps/*.*", None), [("x.bsp".to_owned(), false)]);
+        // Nor by mounting the folder as a mod's.
+        for dir in ["cstrike_downloads", "CSTRIKE_Downloads", "cstrike_downloads.", "cstrike_downloads ", "..", "a/b", "c:"] {
+            assert!(!fs_.add_fallback_game_dir(dir), "{dir}");
+        }
+        assert!(fs_.add_fallback_game_dir("czero"));
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn no_name_makes_the_game_write_a_program() {
+        let tmp = std::env::temp_dir().join(format!("gs-fs-written-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("cstrike")).unwrap();
+        let fs_ = FileSystem::from_layout(&GameLayout::new(&tmp, "cstrike"));
+        for id in [PathId::Game, PathId::GameConfig, PathId::GameDownload, PathId::Base, PathId::Platform] {
+            for name in ["x.dll", "a/b.txt/evil.dll", "x.exe", "x.lnk", "x.url", "x", "x.txt."] {
+                assert!(matches!(fs_.write(name, id, b"MZ"), Err(FsError::InvalidPath(_))), "{name} {id:?}");
+            }
+        }
+        assert!(matches!(fs_.save_download("maps/run.dem", b"x"), Err(FsError::InvalidPath(_))), "a demo is the player's own");
+        assert!(fs_.write("maps/run.dem", PathId::GameDownload, b"x").is_ok());
         fs::remove_dir_all(&tmp).ok();
     }
 
@@ -571,12 +684,20 @@ mod tests {
         fs::create_dir_all(game.join("resource")).unwrap();
         fs::write(game.join("resource/TrackerScheme.res"), b"game").unwrap();
         let fs_ = FileSystem::new(vec![SearchPath { dir: game, id: PathId::Game, writable: false }]);
-        fs_.put_overlay("Resource\\TrackerScheme.res", b"plugin".to_vec());
-        fs_.put_overlay("resource/icon_down.tga", b"icon".to_vec());
+        fs_.put_overlay(1, "Resource\\TrackerScheme.res", b"plugin".to_vec());
+        fs_.put_overlay(1, "resource/icon_down.tga", b"icon".to_vec());
         assert_eq!(fs_.read("resource/trackerscheme.res").unwrap(), b"plugin");
         assert!(fs_.exists("RESOURCE/ICON_DOWN.TGA"), "a file only the overlay has");
         assert!(fs_.clone().read("resource/icon_down.tga").is_ok(), "clones share the overlay");
         assert!(fs_.read("resource/icon_up.tga").is_err());
+        // Another plugin's over it, until it goes.
+        fs_.put_overlay(2, "resource/trackerscheme.res", b"another".to_vec());
+        assert_eq!(fs_.read("resource/TrackerScheme.res").unwrap(), b"another");
+        assert!(fs_.drop_overlay(2) && !fs_.drop_overlay(2));
+        assert_eq!(fs_.read("resource/TrackerScheme.res").unwrap(), b"plugin");
+        fs_.drop_overlay(1);
+        assert_eq!(fs_.read("resource/TrackerScheme.res").unwrap(), b"game");
+        assert!(!fs_.exists("resource/icon_down.tga"));
         let _ = fs::remove_dir_all(&tmp);
     }
 

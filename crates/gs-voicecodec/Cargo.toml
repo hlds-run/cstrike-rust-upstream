@@ -1,6 +1,6 @@
 [package]
 name = "gs-voicecodec"
-description = "Steam-format voice without a Steam client: vendored libopus and SILK SDK, the microphone through cpal"
+description = "Voice in Steam's format: Opus and SILK, the microphone through cpal"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -11,9 +11,6 @@ cpal.workspace = true
 gs-common.workspace = true
 gs-sound.workspace = true
 log.workspace = true
-
-[build-dependencies]
-cc.workspace = true
 
 [lints]
 workspace = true

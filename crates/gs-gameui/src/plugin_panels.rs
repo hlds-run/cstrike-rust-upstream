@@ -1,17 +1,20 @@
 //! The plugins' panels on the pause menu (not in the original, docs/deviations.md "Plugins"):
 //! what a plugin asks for ([`PausePanel`]: sections of fields and buttons running console text
-//! with the fields' values), which a plugin's own menu draws its way or, under
+//! with the fields' values, and settings set at once), which a plugin's own menu draws its way or, under
 //! GameUI's own pause menu, [`PluginPanels`] draws as vgui2 controls: a column of boxes at the
 //! screen's top right, a label per section, a row per field, the buttons side by side or, for a
 //! list, one row each in a list panel that runs the row picked.
 
 use std::any::Any;
 
+use cs_plugin_file::settings::{Kind as SettingKind, Setting};
+use gs_common::token::quoted;
 use gs_vgui::controls::button::Button;
 use gs_vgui::controls::combo_box::ComboBox;
-use gs_vgui::controls::label::Label;
+use gs_vgui::controls::label::{Label, with_label};
 use gs_vgui::controls::list_panel::{ListPanel, with_list};
 use gs_vgui::controls::scroll_bar::ScrollBar;
+use gs_vgui::controls::slider::Slider;
 use gs_vgui::controls::text_entry::{TextEntry, with_te};
 use gs_vgui::controls::toggle::{ToggleButton, ToggleKind, with_toggle};
 use gs_vgui::{Color, Control, Msg, PanelId, Surface, Ui};
@@ -35,12 +38,14 @@ pub struct PanelSection {
     pub list: bool,
 }
 
-/// A field: typed (its placeholder), picked from options, or ticked (its label; `1` or `0`).
+/// A field: typed (its placeholder), picked from options, or ticked (its label; `1` or `0`); or a
+/// setting at what its cvar is now, which a change sets at once.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PanelField {
     Text { placeholder: String },
     Choice { options: Vec<String> },
     Toggle { label: String },
+    Setting { setting: Setting, value: String },
 }
 
 /// A button: its label; the console text it runs, `{0}`, `{1}`… the section's fields' values
@@ -84,12 +89,14 @@ pub fn command(template: &str, values: &[String]) -> Option<String> {
     Some(text)
 }
 
-/// The same panels but for their options (what a drop-down offers): drawn again only when not.
+/// The same panels but for their options (what a drop-down offers) and what their settings are
+/// at: drawn again only when not.
 pub fn same_shape(a: &[PausePanel], b: &[PausePanel]) -> bool {
     let field = |x: &PanelField, y: &PanelField| match (x, y) {
         (PanelField::Text { placeholder: p }, PanelField::Text { placeholder: q }) => p == q,
         (PanelField::Choice { .. }, PanelField::Choice { .. }) => true,
         (PanelField::Toggle { label: p }, PanelField::Toggle { label: q }) => p == q,
+        (PanelField::Setting { setting: p, .. }, PanelField::Setting { setting: q, .. }) => p == q,
         _ => false,
     };
     a.len() == b.len()
@@ -111,6 +118,9 @@ const PAD: i32 = 5;
 const MARGIN: i32 = 8;
 const LIST_ROWS: i32 = 8;
 const BAR: i32 = 6;
+/// A slider's height, and the width of the number beside it.
+const SLIDER: i32 = 22;
+const NUMBER: i32 = 24;
 /// A box's fill (dark boxes).
 const BOX: Color = Color([13, 16, 21, 232]);
 
@@ -127,6 +137,42 @@ enum Kind {
     Text,
     Choice,
     Toggle,
+    /// A setting's control; the label a slider's number is in.
+    Setting(Option<PanelId>),
+}
+
+/// What the control of `setting` stands at, as its cvar's value.
+fn stand(ui: &mut Ui, id: PanelId, setting: &Setting) -> String {
+    match &setting.kind {
+        SettingKind::Switch => u8::from(with_toggle(ui, id, |t, _| t.is_selected()).unwrap_or(false)).to_string(),
+        SettingKind::Slider { from, step, .. } => setting.slid(from + step * ui.ctrl::<Slider>(id).map_or(0, |c| c.st.value()) as f32),
+        SettingKind::Choice(options) => {
+            let text = ComboBox::text(ui, id);
+            options.iter().position(|o| *o == text).unwrap_or(0).to_string()
+        }
+        SettingKind::Text => with_te(ui, id, |te, _| te.text()).unwrap_or_default(),
+    }
+}
+
+/// Puts the control of `setting` at its cvar's `value`.
+fn put(ui: &mut Ui, id: PanelId, setting: &Setting, value: &str, s: &mut dyn Surface) {
+    let number = value.trim().parse::<f32>().unwrap_or(0.0);
+    match &setting.kind {
+        SettingKind::Switch => {
+            with_toggle(ui, id, |t, ui| t.set_selected(ui, id, number != 0.0, s));
+        }
+        SettingKind::Slider { from, step, .. } => {
+            ui.with_ctrl(id, |c, ui| {
+                if let Some(slider) = c.as_any_mut().downcast_mut::<Slider>() {
+                    slider.st.set_value(ui, id, ((number - from) / step).round() as i32, false);
+                }
+            });
+        }
+        SettingKind::Choice(_) => ComboBox::activate_item_by_row(ui, id, number as i32, s),
+        SettingKind::Text => {
+            with_te(ui, id, |te, ui| te.set_text(ui, id, value, s));
+        }
+    }
 }
 
 /// The panels as vgui2 controls under GameUI's pause menu: a column at most the screen's
@@ -185,6 +231,7 @@ impl PluginPanels {
         let (sw, sh) = s.screen_size();
         let px = |v: i32| ui.psv(me, v);
         let (width, row, gap, pad, margin, bar_w) = (px(WIDTH), px(ROW), px(GAP), px(PAD), px(MARGIN), px(BAR));
+        let (slider_h, number_w) = (px(SLIDER), px(NUMBER));
         let inner = width - 2 * pad;
         let label = |ui: &mut Ui, name: &str, text: &str| {
             let id = Label::create(ui, Some(content), name, text);
@@ -234,6 +281,50 @@ impl PluginPanels {
                             let check = ToggleButton::create(ui, Some(content), &name, label, ToggleKind::Check);
                             ui.set_bounds(check, pad, y, inner, row);
                             (check, Kind::Toggle)
+                        }
+                        PanelField::Setting { setting, value } => {
+                            // Its label, and beside it the control (a switch is both).
+                            let left = inner * 2 / 5;
+                            let mut number = None;
+                            if setting.kind != SettingKind::Switch {
+                                let caption = label(ui, "FieldCaption", &setting.label);
+                                ui.set_bounds(caption, pad, y, left, row);
+                            }
+                            let id = match &setting.kind {
+                                SettingKind::Switch => {
+                                    let check = ToggleButton::create(ui, Some(content), &name, &setting.label, ToggleKind::Check);
+                                    ui.set_bounds(check, pad, y, inner, row);
+                                    check
+                                }
+                                SettingKind::Slider { from, to, step } => {
+                                    let slider = Slider::create(ui, Some(content), &name);
+                                    if let Some(c) = ui.ctrl::<Slider>(slider) {
+                                        c.st.set_range(0, ((to - from) / step).round().max(1.0) as i32);
+                                    }
+                                    ui.set_bounds(slider, pad + left, y, inner - left - number_w, slider_h);
+                                    let shown = label(ui, "FieldCaption", value);
+                                    ui.set_bounds(shown, pad + inner - number_w + gap, y, number_w - gap, row);
+                                    number = Some(shown);
+                                    y += slider_h - row;
+                                    slider
+                                }
+                                SettingKind::Choice(options) => {
+                                    let combo = ComboBox::create(ui, Some(content), &name, 12, false);
+                                    for o in options {
+                                        ComboBox::add_item(ui, combo, o, None);
+                                    }
+                                    ui.set_bounds(combo, pad + left, y, inner - left, row);
+                                    combo
+                                }
+                                SettingKind::Text => {
+                                    let entry = TextEntry::create(ui, Some(content), &name);
+                                    ui.set_bounds(entry, pad + left, y, inner - left, row);
+                                    entry
+                                }
+                            };
+                            put(ui, id, setting, value, s);
+                            ui.add_action_signal_target(id, me);
+                            (id, Kind::Setting(number))
                         }
                     };
                     fields.push((id, kind));
@@ -305,13 +396,22 @@ impl PluginPanels {
     }
 
     /// `panels` of the same shape: each drop-down's options as they are now, its pick kept by
-    /// its text where it is still there.
+    /// its text where it is still there; each setting where something else set its cvar.
     pub fn update(ui: &mut Ui, me: PanelId, panels: &[PausePanel], s: &mut dyn Surface) {
         let Some(sections) = ui.ctrl::<PluginPanels>(me).map(|c| c.sections.iter().map(|b| (b.at, b.fields.clone())).collect::<Vec<_>>()) else { return };
         let was = ui.ctrl::<PluginPanels>(me).map(|c| c.built.clone()).unwrap_or_default();
         for ((p, k), fields) in sections {
             let (Some(now), Some(then)) = (panels.get(p).and_then(|x| x.sections.get(k)), was.get(p).and_then(|x| x.sections.get(k))) else { continue };
             for (f, &(id, kind)) in fields.iter().enumerate() {
+                if let (Some(PanelField::Setting { setting, value }), Some(PanelField::Setting { value: old, .. }), Kind::Setting(number)) = (now.fields.get(f), then.fields.get(f), kind) {
+                    if value != old && stand(ui, id, setting) != *value {
+                        put(ui, id, setting, value, s);
+                    }
+                    if let Some(number) = number {
+                        with_label(ui, number, |l, ui| l.set_text(ui, value));
+                    }
+                    continue;
+                }
                 let (Some(PanelField::Choice { options }), Some(PanelField::Choice { options: old })) = (now.fields.get(f), then.fields.get(f)) else { continue };
                 if kind != Kind::Choice || options == old {
                     continue;
@@ -343,8 +443,19 @@ impl PluginPanels {
                 Kind::Text => with_te(ui, id, |te, _| te.text()).unwrap_or_default(),
                 Kind::Choice => ComboBox::text(ui, id),
                 Kind::Toggle => if with_toggle(ui, id, |t, _| t.is_selected()).unwrap_or(false) { "1" } else { "0" }.to_owned(),
+                Kind::Setting(_) => String::new(),
             })
             .collect()
+    }
+
+    /// Control `id` was moved: the cvar it is the setting of set to where it stands.
+    fn moved(&self, ui: &mut Ui, id: PanelId) {
+        let field = self.sections.iter().find_map(|b| Some((b.at, b.fields.iter().position(|(control, _)| *control == id)?)));
+        let Some(PanelField::Setting { setting, value }) = field.and_then(|((p, k), f)| self.built.get(p)?.sections.get(k)?.fields.get(f)) else { return };
+        let now = stand(ui, id, setting);
+        if now != *value {
+            self.host.borrow_mut().client_cmd(&format!("{} {}", setting.cvar, quoted(&now)));
+        }
     }
 
     /// Button `b` of section `index` pressed: its console text run (none while a value it
@@ -369,9 +480,15 @@ impl Control for PluginPanels {
         "PluginPanels"
     }
 
-    /// A button (`plugin:<section>:<button>`), or a list's row picked: what it runs; the bar
-    /// moved or the wheel turned over the column: the content scrolled.
-    fn on_message(&mut self, ui: &mut Ui, _me: PanelId, msg: &Msg, _from: Option<PanelId>, s: &mut dyn Surface) -> bool {
+    /// A button (`plugin:<section>:<button>`), or a list's row picked: what it runs; a setting
+    /// moved: its cvar; the bar moved or the wheel turned over the column: the content scrolled.
+    fn on_message(&mut self, ui: &mut Ui, _me: PanelId, msg: &Msg, from: Option<PanelId>, s: &mut dyn Surface) -> bool {
+        if msg.is("CheckButtonChecked") || msg.is("SliderMoved") || msg.is("TextChanged") {
+            if let Some(from) = from {
+                self.moved(ui, from);
+            }
+            return true;
+        }
         if msg.is("Command") {
             let command = msg.get_str("command");
             let Some(rest) = command.strip_prefix("plugin:") else { return false };

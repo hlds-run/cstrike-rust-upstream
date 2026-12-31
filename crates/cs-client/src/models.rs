@@ -111,6 +111,15 @@ pub struct ModelDraw {
     pub held_by: Option<usize>,
     /// Posed for who asked ([`StudioRenderer::draw`]'s `unseen`), not to be drawn.
     pub unseen: bool,
+    /// The entity, when its model is a hostage's ([`is_hostage`], whatever slash a map puts before
+    /// it: `cs_747`'s are `/models/hostage.mdl`).
+    pub hostage: Option<usize>,
+}
+
+/// Whether the model precached as `path` is a hostage's: `models/hostage.mdl`, on old maps
+/// `models/scientist.mdl`.
+pub fn is_hostage(path: &str) -> bool {
+    path.starts_with("models/hostage") || path.starts_with("models/scientist")
 }
 
 /// Frame inputs.
@@ -623,6 +632,7 @@ impl StudioRenderer {
             player: Some(source.number),
             held_by: None,
             unseen: f.unseen,
+            hostage: None,
         });
         if let (Some(model), Some(bones)) = (weapon, weapon_bones)
             && !bones.is_empty()
@@ -644,6 +654,7 @@ impl StudioRenderer {
                 player: None,
                 held_by: Some(source.number),
                 unseen: f.unseen,
+                hostage: None,
             });
         }
     }
@@ -718,6 +729,7 @@ impl StudioRenderer {
             player: None,
             held_by: None,
             unseen: false,
+            hostage: index.filter(|_| f.level.model_name(ent.curstate.modelindex()).is_some_and(|path| is_hostage(path.trim_start_matches(['/', '\\'])))),
         });
     }
 
@@ -782,6 +794,7 @@ impl StudioRenderer {
             player: None,
             held_by: None,
             unseen: false,
+            hostage: None,
         });
     }
 }
@@ -818,6 +831,7 @@ mod tests {
             bbmax: [0.0; 3],
             flags: 0,
             bones: Vec::new(),
+            skeleton: 0,
             controllers: Vec::new(),
             hitboxes: Vec::new(),
             sequences: vec![seq],

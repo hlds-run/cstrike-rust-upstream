@@ -150,5 +150,5 @@ pub(crate) fn build_sprite(src: &SpriteSource, draw: &SpriteDraw, view: &SpriteV
     let first = geo.index_count();
     geo.vertices.extend(quad);
     geo.indices.extend([0, 1, 2, 0, 2, 3].map(|k| base + k));
-    meshes.push(MeshDraw { indices: first..geo.index_count(), texture: index as u32, key: key(draw.rendermode), sprite: None });
+    meshes.push(MeshDraw { indices: first..geo.index_count(), texture: index as u32, key: key(draw.rendermode), sprite: None, plain: false });
 }

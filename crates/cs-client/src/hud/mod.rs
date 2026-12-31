@@ -102,6 +102,10 @@ pub trait HudEngine {
     fn console_print(&mut self, text: &str);
     /// `pfnGetPlayerInfo` (1-based; `None` for empty slots).
     fn player_info(&self, index: i32) -> Option<PlayerInfo>;
+    /// The slot whose [`PlayerInfo::thisplayer`] is on (1-based).
+    fn local_player(&self) -> Option<i32> {
+        (1..=32).find(|&i| self.player_info(i).is_some_and(|p| p.thisplayer))
+    }
     /// `pfnPlaySoundByName`.
     fn play_sound(&mut self, name: &str, volume: f32);
     /// `pfnPlaySoundByNameAtPitch` (`!` names are sentences).
@@ -149,6 +153,11 @@ pub trait HudEngine {
     /// elements, which the original's text (the server's messages, the status bar) keeps clear
     /// of ([`clear`]); none by default.
     fn text_boxes(&self) -> Vec<[i32; 4]> {
+        Vec::new()
+    }
+    /// The boxes of what it draws for a few seconds, to be read (who killed the player), which
+    /// the server's messages step aside of meanwhile; none by default.
+    fn passing_boxes(&self) -> Vec<[i32; 4]> {
         Vec::new()
     }
     /// The engine draws its own `element` in place of the original's, which is skipped.
@@ -487,6 +496,9 @@ pub enum HudElement {
     DeathNotice,
     /// `CHudAmmo::DrawWList`: the weapon menu (its selection still the original's).
     WeaponSelection,
+    /// `HistoryResource::DrawAmmoHistory`: the pickups down the right side (weapons, ammo,
+    /// items; still kept as they come).
+    PickupHistory,
     /// `CHudStatusBar`'s player ID line (still parsed for [`HudSnapshot::status`]).
     StatusBar,
     /// `CCSSpectatorGUI`'s top bar (scores, timer, map) and bottom strip with the observed
@@ -535,7 +547,8 @@ pub struct ChatPrint<'a> {
     pub print: u32,
     /// The format as the message gave it (`#Cstrike_Chat_All`, `#Game_join_ct`, or text).
     pub format: &'a str,
-    /// The sender's team (1 Terrorist, 2 CT), 0 without a sender.
+    /// The sender's number, 0 for the server, and their team (1 Terrorist, 2 CT, 0 without one).
+    pub sender: i32,
     pub team: i32,
     /// The arguments as the message gave them (localization tokens kept).
     pub args: &'a [String],
@@ -931,6 +944,11 @@ impl Hud {
         self.hide & hide::ALL == 0 && !self.intermission && matches!(self.state.user1, 0 | 4) && self.fov <= 44
     }
 
+    /// The night vision is on (`NVGToggle`).
+    pub fn night_vision(&self) -> bool {
+        self.nightvision.on
+    }
+
     /// The seconds since `Damage` last told of damage taken, if it ever did.
     pub fn hurt_for(&self) -> Option<f32> {
         self.health.hurt_at.map(|at| self.time - at)
@@ -938,6 +956,21 @@ impl Hud {
 
     pub fn current_ammo(&self) -> Option<(i32, i32)> {
         self.ammo.current_ammo()
+    }
+
+    /// Weapon `id` (`m_iId`; the current one without one) as the server named it
+    /// (`weapon_ak47`), its clip and its ammo in reserve.
+    pub fn weapon(&self, id: Option<i32>) -> Option<(&str, i32, i32)> {
+        self.ammo.named(id)
+    }
+
+    pub fn armor(&self) -> i32 {
+        self.battery.armor().unwrap_or(0)
+    }
+
+    /// The rounds won by the Terrorists and the CTs (`TeamScore`).
+    pub fn team_scores(&self) -> (i32, i32) {
+        self.viewport.team_scores()
     }
 
     /// `CHudStatusIcons::InBuyZone`.
@@ -976,7 +1009,7 @@ impl Hud {
             hint: self.messages.hint(self.time),
             menu: self.menu.is_displayed().then(|| self.menu.text.clone()),
             speaking: {
-                let mut s = self.voice.speakers();
+                let mut s = self.voice.speakers(eng);
                 if self.voice.local_talking()
                     && let Some(local) = self.local_index(eng)
                 {
@@ -1004,7 +1037,7 @@ impl Hud {
 
     /// The local player's `g_PlayerExtraInfo` index (`GetPlayerInfo(i).thisplayer`).
     pub fn local_index(&self, eng: &dyn HudEngine) -> Option<usize> {
-        (1..=32).find(|&i| eng.player_info(i).is_some_and(|p| p.thisplayer)).map(|i| i as usize)
+        eng.local_player().map(|i| i as usize)
     }
 
     /// What the viewport's menus gate on.
@@ -1719,6 +1752,13 @@ impl Hud {
         self.fog = FogParams::default();
         // CHudSpectator::InitHUDData.
         self.observer_init_hud_data(eng);
+    }
+
+    /// The clock of [`Hud::redraw`] in a frame that is not drawn, so that what a message starts
+    /// meanwhile is timed from when it came (not in the original, whose clock stands then).
+    pub fn pass(&mut self, time: f32) {
+        self.old_time = self.time;
+        self.time = time;
     }
 
     /// `CHud::Redraw(time, intermission)`, then the VGUI2 viewport on top.

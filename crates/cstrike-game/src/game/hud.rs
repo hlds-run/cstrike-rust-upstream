@@ -25,6 +25,9 @@ impl Running {
                 movie: &mut self.movie,
                 ui_ops: &mut self.ui_ops,
                 plugins: &mut self.plugins,
+                output: &self.output,
+                commands: &self.plugin_commands,
+                now: &self.news.now,
             },
         )
     }
@@ -45,7 +48,10 @@ impl Running {
                 motd: Some(&mut self.engine.motd),
                 plugins: Some(hud_host::PluginLink {
                     plugins: &mut self.plugins,
-                    env: hud_host::PluginEnv { window: &self.window, gpu: &self.gpu, format: self.config.format, commands: &self.plugin_commands },
+                    output: &self.output,
+                    commands: &self.plugin_commands,
+                    fights: &self.fights,
+                    news: &mut self.news,
                     updated: false,
                 }),
                 chat: Some(&self.chat),
@@ -138,8 +144,8 @@ impl Running {
         !self.chat.is_open() && !self.hud.cursor_visible()
     }
 
-    /// `HUD_Redraw` into this frame's 2D overlay.
-    pub(super) fn draw_hud(&mut self) -> Vec<gs_draw::DrawCmd> {
+    /// `HUD_Redraw` into the 2D overlay of a frame that shows `view` (projection · view).
+    pub(super) fn draw_hud(&mut self, view: &[f32; 16]) -> Vec<gs_draw::DrawCmd> {
         self.screen.begin_frame();
         // R_DrawScreenFade: drawn by R_RenderView after the view model, so it lies under every
         // 2D layer; not in the overview map modes (onlyClientDraw) or outside the game.
@@ -162,6 +168,13 @@ impl Running {
             let (time, intermission) = (self.client.time() as f32, self.client.level().intermission != 0);
             let (hud, mut eng) = self.hud_host();
             hud.redraw(time, intermission, &mut eng);
+            for (player, mute) in self.plugins.voice_mutes() {
+                let (hud, mut eng) = self.hud_host();
+                hud.set_voice_muted(player, mute, &mut eng);
+            }
+            let localize = Arc::clone(&self.screen.localize);
+            let host = self.output.plugin_host(&self.fs, &self.console, &localize, &self.plugin_commands);
+            self.plugins.draw(&host, &self.news.now, &mut self.renderer, &mut self.screen, view);
         }
         // SCR_UpdateScreen (not while disconnected). The pre-VGUI center-print check of a
         // finale/cutscene only counts down: the 3D view covers what it draws.
@@ -175,10 +188,10 @@ impl Running {
                 let notifytime = self.console.cvars.value("con_notifytime");
                 // A plugin's chat shows the line being typed itself.
                 let chat_line = !self.plugins.replaces(cs_client::hud::HudElement::Chat);
-                notify::draw_notify(&mut self.screen, &self.nprint, &self.chat, self.realtime, notifytime, (chat_y, chat_line));
+                notify::draw_notify(&mut self.screen, &self.nprint, &self.chat, self.clock.realtime, notifytime, (chat_y, chat_line));
             }
             if matches!(self.client.level().intermission, 2 | 3) && !chat_open {
-                self.center.countdown(self.frametime);
+                self.center.countdown(self.clock.frametime);
             }
         }
         // SCR_DrawConnectMsg, before VGui_Paint: in game the 3D view painted inside VGui_Paint
@@ -200,7 +213,7 @@ impl Running {
             // After the VGUI2 tree: SCR_DrawFPS, SCR_NetGraph, then (only while GameUI is
             // hidden) the PAUSED plaque and the center print.
             if self.console.cvars.value("cl_showfps") != 0.0 {
-                self.fps.draw(&mut self.screen, self.frametime);
+                self.fps.draw(&mut self.screen, self.clock.frametime);
             }
             if let Some(stats) = self.client.net_stats() {
                 // A plugin may draw it its own way.
@@ -211,9 +224,9 @@ impl Running {
                 } else {
                     cs_plugin::NetLink::Loading
                 };
-                let view = cs_plugin::NetGraphView { stats: &stats, graph_held: self.input.graph_held(), frametime: self.frametime, realtime: self.realtime, link };
+                let view = cs_plugin::NetGraphView { stats: &stats, graph_held: self.input.graph_held(), frametime: self.clock.frametime, realtime: self.clock.realtime, link };
                 if !self.plugins.net_graph(&view, &self.console.cvars, &mut self.screen) {
-                    self.net_graph.draw(&mut self.screen, &mut self.console.cvars, &stats, self.input.graph_held(), self.frametime);
+                    self.net_graph.draw(&mut self.screen, &mut self.console.cvars, &stats, self.input.graph_held(), self.clock.frametime);
                 }
             }
             if !self.gameui.is_game_ui_active() {
@@ -225,7 +238,7 @@ impl Running {
                 }
                 let con = scr::con_color(self.console.cvars.string("con_color"));
                 let printspeed = self.console.cvars.value("scr_printspeed");
-                self.center.check_draw(&mut self.screen, self.frametime, self.client.level().intermission, chat_open, self.client.time(), printspeed, con);
+                self.center.check_draw(&mut self.screen, self.clock.frametime, self.client.level().intermission, chat_open, self.client.time(), printspeed, con);
             }
         }
         self.renderer.update_glyphs(&mut self.screen.atlas);
@@ -265,17 +278,7 @@ impl Running {
             loading_shown: false,
             panels: Vec::new(),
         };
-        let host = cs_plugin::Host {
-            window: &self.window,
-            device: &self.gpu.device,
-            queue: &self.gpu.queue,
-            format: self.config.format,
-            fs: &self.fs,
-            size: self.vid,
-            cvars: &self.console.cvars,
-            localize: &self.screen.localize,
-            commands: &self.plugin_commands,
-        };
+        let host = self.output.plugin_host(&self.fs, &self.console, &self.screen.localize, &self.plugin_commands);
         let shown = self.plugins.game_menu(&host, &mut menu);
         let loading = shown && menu.loading_shown;
         self.ui_ops.extend(menu.commands.into_iter().map(UiOp::MenuCommand));
@@ -297,7 +300,7 @@ impl Running {
             let mut h = self.gameui.host.borrow_mut();
             h.level_name = level;
             h.max_clients = i32::from(self.client.protocol().maxclients);
-            h.time = self.start.elapsed().as_secs_f64();
+            h.time = self.clock.start.elapsed().as_secs_f64();
             h.steam = crate::cmdline::argv().iter().any(|a| a.eq_ignore_ascii_case("-steam"));
             h.con_mono = self.console.cvars.value("con_mono");
             h.toggle_console_key = toggle;
@@ -366,15 +369,14 @@ impl Running {
         for e in std::mem::take(&mut self.ui_events) {
             self.gameui_engine_event(e);
         }
-        self.gameui.ui.time_ms = self.start.elapsed().as_millis() as u32;
-        for (dev, text) in notify::take_console_text() {
-            if dev {
-                self.gameui.con_dprintf(&text);
-            } else {
-                self.gameui.con_printf(&text);
+        self.gameui.ui.time_ms = self.clock.start.elapsed().as_millis() as u32;
+        self.console_text();
+        let mut ops = std::mem::take(&mut self.ui_ops);
+        for op in ops.extract_if(.., |op| matches!(op, UiOp::Plugin { .. })) {
+            if let UiOp::Plugin { what, name } = op {
+                self.plugin_command(&what, &name);
             }
         }
-        let ops = std::mem::take(&mut self.ui_ops);
         let mut activated = false;
         let mut condump = false;
         let requests = {
@@ -402,6 +404,11 @@ impl Running {
                         self.gameui.loading_finished();
                     }
                     UiOp::MenuCommand(c) => self.gameui.menu_command(&c, &mut s),
+                    UiOp::Plugins => {
+                        self.gameui.toggle_plugins(&mut s);
+                        activated |= self.gameui.plugins_shown();
+                    }
+                    UiOp::Plugin { .. } => {}
                 }
             }
             self.gameui.set_plugin_panels(panels, &mut s);
@@ -452,6 +459,19 @@ impl Running {
                     }
                 }
                 gs_gameui::HostRequest::VoiceScale(v) => self.console.cvars.set_value_only("voice_scale", v),
+                gs_gameui::HostRequest::Plugin { file, order } => self.order_plugin(file, order),
+            }
+        }
+    }
+
+    /// `VGuiWrap2_Con_Printf` / `Con_DPrintf`: the console text printed since the last call into
+    /// GameUI's console.
+    pub(super) fn console_text(&mut self) {
+        for (dev, text) in notify::take_console_text() {
+            if dev {
+                self.gameui.con_dprintf(&text);
+            } else {
+                self.gameui.con_printf(&text);
             }
         }
     }

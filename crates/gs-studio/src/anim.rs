@@ -96,7 +96,8 @@ pub fn irotate(m: &Mat3x4, v: [f32; 3]) -> [f32; 3] {
     [0, 1, 2].map(|i| v[0] * m[0][i] + v[1] * m[1][i] + v[2] * m[2][i])
 }
 
-/// Animation values of one channel at frame `k` and `k+1`.
+/// Animation values of one channel at frame `k` and `k+1`. (A run of no frames, which
+/// `studiomdl` never writes, ends the stream: the original walks on through the memory.)
 fn channel_values(data: &[u8], stream: usize, frame: i32) -> Option<(i16, i16)> {
     let byte = |at: usize| data.get(at).copied();
     let value = |at: usize| Some(i16::from_le_bytes([byte(at)?, byte(at + 1)?]));
@@ -108,6 +109,9 @@ fn channel_values(data: &[u8], stream: usize, frame: i32) -> Option<(i16, i16)> 
         k = 0;
     }
     while total <= k {
+        if total == 0 {
+            return None;
+        }
         k -= total;
         p += 2 * (valid as usize + 1);
         valid = i32::from(byte(p)?);

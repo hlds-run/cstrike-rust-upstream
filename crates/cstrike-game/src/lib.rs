@@ -1,8 +1,9 @@
-//! Counter-Strike 1.6 client: [`run`] with the plugins an executable builds in.
+//! Counter-Strike 1.6 client: [`run`], with the plugins in the folder beside it ([`loader`]).
 
 mod audio;
 mod cmdline;
 mod console;
+mod crash;
 mod demoplayer;
 mod dirs;
 mod effects;
@@ -10,20 +11,23 @@ mod engine_cmds;
 mod engine_cvars;
 mod event_host;
 mod ffi;
+mod fights;
 mod game;
 mod headless;
 mod gameui_host;
 mod hud_host;
 mod launcher;
 mod lightstyles;
+mod loader;
 mod motd;
 mod mouse_parms;
 mod notify;
 mod netgraph;
+mod output;
 mod registry;
 mod scene;
 mod scr;
-pub mod shot;
+mod shot;
 mod spectate;
 mod viewer;
 mod video;
@@ -31,7 +35,8 @@ mod video;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use cs_plugin::{ShotLayers, ShotRequest, ViewSpec};
 use glam::Vec3;
 use gs_fs::FileSystem;
 
@@ -162,6 +167,11 @@ enum Cmd {
         /// `--quit-after`, so scripted runs never open a window.
         #[arg(long)]
         hidden: bool,
+        /// For writing plugins: every file in the plugins' folder runs that is not switched off,
+        /// and in DIR (where they are built), and one written anew takes the old one's place in
+        /// the running game.
+        #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = true)]
+        dev_plugins: Option<Option<PathBuf>>,
         /// Engine command-line parameters after `--` (`-console`, `-steam`, `-demoedit`, …), which
         /// the engine and GameUI test with `COM_CheckParm` on the process command line.
         #[arg(last = true)]
@@ -200,14 +210,14 @@ fn vec3(v: Option<Vec<f32>>) -> Option<Vec3> {
 }
 
 /// The game's logging: info, wgpu's own warnings only.
-pub fn init_logging() {
+fn init_logging() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"))
         .init();
 }
 
 /// The game's files: the Half-Life directory `basedir` (else `$GS_BASEDIR` or Steam's) with
 /// the mod `game`, as the command line asks for them.
-pub fn file_system(basedir: Option<PathBuf>, game: &str) -> Result<FileSystem> {
+fn file_system(basedir: Option<PathBuf>, game: &str) -> Result<FileSystem> {
     cmdline::init_from_process(game);
     let base = basedir.or_else(gs_fs::default_base_dir).context("Half-Life directory not found; pass --basedir")?;
     let layout = dirs::layout(base);
@@ -217,10 +227,34 @@ pub fn file_system(basedir: Option<PathBuf>, game: &str) -> Result<FileSystem> {
     Ok(FileSystem::from_layout(&layout))
 }
 
-/// The game as its command line asks, with the plugins `plugins` makes (in the order their
-/// hooks run).
-pub fn run(plugins: fn() -> cs_plugin::Plugins) -> Result<()> {
+/// The program as a plugin's own command line finds it.
+struct Program;
+
+impl cs_plugin::Program for Program {
+    fn file_system(&self, basedir: Option<PathBuf>, game: &str) -> Result<FileSystem> {
+        file_system(basedir, game)
+    }
+
+    fn shot(&self, fs: &FileSystem, shot: &ShotRequest, layers: &mut dyn ShotLayers) -> Result<()> {
+        shot::run(fs, shot, Some(layers))
+    }
+}
+
+/// The game as its command line asks: a command of its own, or a plugin's
+/// ([`cs_plugin::Plugin::command_line`]).
+pub fn run() -> Result<()> {
     init_logging();
+    crash::watch();
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if args.first().is_some_and(|name| !name.starts_with('-') && name != "help" && Cli::command().find_subcommand(name).is_none()) {
+        let mut plugins = loader::Loader::new(None).load_all();
+        if let Some(result) = plugins.command_line(&Program, &args) {
+            return result;
+        }
+        if let Some(fallen) = plugins.take_fallen().pop() {
+            bail!("{}: {}", fallen.id, fallen.said);
+        }
+    }
     let cli = Cli::parse();
     let fs = file_system(cli.basedir, &cli.game)?;
     match cli.cmd {
@@ -229,18 +263,18 @@ pub fn run(plugins: fn() -> cs_plugin::Plugins) -> Result<()> {
             viewer::ViewerOptions { map: camera.map, pos: vec3(camera.pos), angles: vec3(camera.ang), fov: camera.fov, size },
         ),
         Cmd::Shot { camera, views, yaws, size, time, out, fog, underwater } => {
-            let mut specs = views.iter().map(|v| shot::ViewSpec::parse(v)).collect::<Result<Vec<_>>>()?;
+            let mut specs = views.iter().map(|v| ViewSpec::parse(v)).collect::<Result<Vec<_>>>()?;
             if specs.is_empty() {
-                specs.push(shot::ViewSpec { pos: vec3(camera.pos), angles: vec3(camera.ang) });
+                specs.push(ViewSpec { pos: vec3(camera.pos), angles: vec3(camera.ang) });
             }
-            let fog = gs_render::Fog { user: fog.as_deref().map(shot::parse_fog).transpose()?, underwater };
-            let req = shot::ShotRequest { map: camera.map, views: specs, yaws, fov: camera.fov, size, time, out, fog };
+            let fog = gs_render::Fog { user: fog.as_deref().map(cs_plugin::parse_fog).transpose()?, underwater };
+            let req = ShotRequest { map: camera.map, views: specs, yaws, fov: camera.fov, size, time, out, fog };
             shot::run(&fs, &req, None)
         }
         Cmd::Headless { address, name, seconds, port, commands } => {
             headless::run(fs, &headless::HeadlessOptions { address, name, seconds, port, commands })
         }
-        Cmd::Play { address, name, nick, size, fov, shots, launch_shots, quit_after, commands, holds, looks, keys, typed, clicks, sound_dump, steam_auth, hidden, engine_args: _ } => {
+        Cmd::Play { address, name, nick, size, fov, shots, launch_shots, quit_after, commands, holds, looks, keys, typed, clicks, sound_dump, steam_auth, hidden, dev_plugins, engine_args: _ } => {
             let parse_shots = |list: &[String], flag: &str| {
                 let mut out = list
                     .iter()
@@ -310,7 +344,7 @@ pub fn run(plugins: fn() -> cs_plugin::Plugins) -> Result<()> {
                 .collect::<Result<Vec<_>>>()?;
             clicks.sort_by(|a, b| a.0.total_cmp(&b.0));
             let hidden = hidden || quit_after.is_some();
-            game::run(fs, game::GameOptions { address, name, nick, size, fov, shots, launch_shots, quit_after, commands, holds, looks, keys, typed: typed_chars, clicks, sound_dump, steam_auth, hidden, plugins })
+            game::run(fs, game::GameOptions { address, name, nick, size, fov, shots, launch_shots, quit_after, commands, holds, looks, keys, typed: typed_chars, clicks, sound_dump, steam_auth, hidden, dev_plugins })
         }
     }
 }

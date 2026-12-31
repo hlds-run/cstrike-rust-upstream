@@ -10,6 +10,7 @@ use gs_pmove::{Physent, PmTrace};
 use gs_protocol::structs::EventArgs;
 
 use crate::particleman::ParticleMan;
+use crate::smokes::Smokes;
 use crate::weather::Environment;
 
 const CHAN_AUTO: i32 = 0;
@@ -68,15 +69,22 @@ pub trait EventApi {
     /// its plane's normal, the surface's texture type and the entity hit (for a host placing
     /// impact decals its own way). Nothing by default.
     fn bullet_impact(&mut self, _origin: Vec3, _normal: Vec3, _texture_type: u8, _entity: i32) {}
-    /// A bullet `EV_HLDM_FireBullets` fires: from `src` to `end`, its spread applied (as the
-    /// server's: the event carries its spread), before it goes through anything (for a host
-    /// telling which shot drew the blood the server shows). Nothing by default.
-    fn bullet(&mut self, _src: Vec3, _end: Vec3) {}
-    /// A smoke grenade's detonation at `origin` (`EV_CreateSmoke` with `iparam2` 1): whether
-    /// the host draws its smoke its own way (then no gas cloud). Not by default.
-    fn smoke_detonation(&mut self, _origin: Vec3) -> bool {
+    /// Whether the host shows what a bullet's impact at `at` throws up its own way: its sparks,
+    /// puff and particles are then left out here, [`EventApi::bullet_strike`] told instead. Not
+    /// by default.
+    fn shows_strikes(&self, _at: Vec3) -> bool {
         false
     }
+    /// A bullet's impact on the world or a brush entity, where it goes in and where it comes
+    /// out, for such a host: where, the surface's normal, where the trace that met it started
+    /// (beyond it, for one coming out), where the bullet was fired and the surface's texture
+    /// type.
+    fn bullet_strike(&mut self, _origin: Vec3, _normal: Vec3, _from: Vec3, _fired: Vec3, _texture_type: u8) {}
+    /// A bullet `EV_HLDM_FireBullets` fires: from `src` to `end`, its spread applied (as the
+    /// server's: the event carries its spread), before it goes through anything, and the first
+    /// thing it meets (`hit`; `end` when nothing), for a host telling which shot drew the blood
+    /// the server shows or drawing its tracer. Nothing by default.
+    fn bullet(&mut self, _src: Vec3, _end: Vec3, _hit: Vec3) {}
     /// `R_DecalRemoveAll` for every decal texture.
     fn remove_all_decals(&mut self);
     /// The engine effects (`pEfxAPI`) and their view of the client.
@@ -120,6 +128,8 @@ pub struct ClientEvents {
     corpses: [Option<u32>; MAX_CORPSES],
     /// `g_pParticleMan`: smoke-grenade clouds and weather particles.
     pub particleman: ParticleMan,
+    /// The smoke grenades' smokes standing, for a host that draws them its own way.
+    pub smokes: Smokes,
     /// `g_Environment`: map weather and wind.
     pub environment: Environment,
     /// `g_iUser1`, `g_iUser2`: observer mode and target (in-eye makes the target "local").
@@ -149,6 +159,7 @@ impl Default for ClientEvents {
             holding_shield: false,
             corpses: [None; MAX_CORPSES],
             particleman: ParticleMan::default(),
+            smokes: Smokes::default(),
             environment: Environment::default(),
             observer: (0, 0),
             max_shells: 60,
@@ -175,6 +186,16 @@ fn penetration(bullet: i32) -> (f32, i32) {
         15 => (800.0, 50),
         _ => (0.0, 0),
     }
+}
+
+/// An impact the host shows ([`EventApi::bullet_strike`]): where the trace that met the surface
+/// started, where the bullet was fired, and the surface's texture type (`None`: the sky, which
+/// throws nothing up).
+#[derive(Debug, Clone, Copy)]
+struct Shown {
+    from: Vec3,
+    fired: Vec3,
+    surface: Option<u8>,
 }
 
 /// Pitch/yaw adjustment of a fire event's angles.
@@ -317,6 +338,22 @@ impl ClientEvents {
     pub fn is_hooked(name: &str) -> bool {
         let short = hook_name(name);
         matches!(short.as_str(), "train" | "vehicle" | "knife" | "decal_reset" | "createsmoke" | "createexplo" | "elite_left" | "elite_right") || fire_spec(&short).is_some()
+    }
+
+    /// The gun whose shot the event `name` is, for a host drawing its tracers: as its view model
+    /// is named (`ak47`: `v_ak47.mdl`), whether its silencer is on, and whether it is the left
+    /// one of the elites. `None` for what is no shot.
+    pub fn shot_of(name: &str, args: &EventArgs) -> Option<(String, bool, bool)> {
+        let short = hook_name(name);
+        Some(match short.as_str() {
+            "elite_left" => ("elite".to_owned(), false, true),
+            "elite_right" => ("elite".to_owned(), false, false),
+            "mp5n" => ("mp5".to_owned(), false, false),
+            "usp" => (short, args.bparam2() != 0, false),
+            "m4a1" => (short, args.bparam1() != 0, false),
+            other if fire_spec(other).is_some() => (short, false, false),
+            _ => return None,
+        })
     }
 
     /// The common fire skeleton (§6.1).
@@ -522,13 +559,16 @@ impl ClientEvents {
             } else {
                 add(add(dir_shooting, scale(right, spread[0])), scale(up, spread[1]))
             };
+            let fired = src;
             let mut end = add(src, scale(dir, distance));
-            api.bullet(src, end);
             api.set_solid_players(idx - 1);
             let mut sparks = false;
             let mut pen = penetration_count;
             while pen != 0 {
                 let tr = api.player_trace(src, end, PM_NORMAL);
+                if pen == penetration_count {
+                    api.bullet(src, end, tr.endpos);
+                }
                 let dist = distance * tr.fraction;
                 if dist == 0.0 {
                     break;
@@ -565,7 +605,13 @@ impl ClientEvents {
                     }
                     _ => {}
                 }
-                self.decal_gunshot(api, &tr, smoke_scale, rgb, sparks, tex);
+                // A host showing the impacts takes the surface's own type: the sound's leaves
+                // out the brush entities' and the buckshot's; the sky throws nothing up.
+                let shown = api.shows_strikes(tr.endpos).then(|| {
+                    let surface = api.trace_texture(tr.ent, src, end).map_or(Some(0), |t| (!t.eq_ignore_ascii_case("sky")).then(|| surface_type(api, &t)));
+                    Shown { from: src, fired, surface }
+                });
+                self.decal_gunshot(api, &tr, smoke_scale, rgb, sparks, tex, shown);
                 if pen == 0 {
                     break;
                 }
@@ -578,7 +624,7 @@ impl ClientEvents {
                     let t2 = api.player_trace(a, b, PM_NORMAL);
                     if t2.startsolid && t2.inopen {
                         let back = api.player_trace(b, a, PM_NORMAL);
-                        self.decal_gunshot(api, &back, smoke_scale, rgb, sparks, tex);
+                        self.decal_gunshot(api, &back, smoke_scale, rgb, sparks, tex, shown.map(|s| Shown { from: b, ..s }));
                         break;
                     }
                 }
@@ -587,12 +633,20 @@ impl ClientEvents {
         }
     }
 
-    /// `EV_HLDM_DecalGunshot`: decal, sparks and a wall puff on brush hits.
-    fn decal_gunshot(&mut self, api: &mut dyn EventApi, tr: &PmTrace, smoke_scale: f32, rgb: [u8; 3], sparks: bool, tex: u8) {
+    /// `EV_HLDM_DecalGunshot`: decal, sparks and a wall puff on brush hits; the sparks and the
+    /// puff the host's where it has them `shown`.
+    #[allow(clippy::too_many_arguments)]
+    fn decal_gunshot(&mut self, api: &mut dyn EventApi, tr: &PmTrace, smoke_scale: f32, rgb: [u8; 3], sparks: bool, tex: u8, shown: Option<Shown>) {
         let Some(pe) = api.physent(tr.ent).filter(|pe| pe.solid == SOLID_BSP) else { return };
         let decal = damage_decal(api, &pe);
-        gunshot_decal_trace(api, tr, &decal, tex);
+        gunshot_decal_trace(api, tr, &decal, tex, shown.is_none());
         let n = tr.plane_normal;
+        if let Some(shown) = shown {
+            if let Some(surface) = shown.surface {
+                api.bullet_strike(tr.endpos, n, shown.from, shown.fired, surface);
+            }
+            return;
+        }
         if sparks {
             let fx = api.efx().0;
             let d = [n[0] * fx.random_float(4.0, 10.0), n[1] * fx.random_float(4.0, 10.0), n[2] * fx.random_float(4.0, 10.0)];
@@ -702,6 +756,7 @@ impl ClientEvents {
     fn remove_all_decals(&mut self, api: &mut dyn EventApi) {
         api.remove_all_decals();
         self.particleman.reset();
+        self.smokes.clear();
         let (fx, _) = api.efx();
         for slot in &mut self.corpses {
             if let Some(id) = slot.take()
@@ -716,15 +771,14 @@ impl ClientEvents {
     /// hardware renderer); other calls are smoke puffs.
     fn create_smoke(&mut self, api: &mut dyn EventApi, args: &EventArgs) {
         if args.iparam2() == 1 {
-            // A host drawing the grenades' smokes its own way takes the detonation.
-            if api.smoke_detonation(args.origin()) {
-                return;
-            }
+            self.smokes.went_off(args.origin());
             let time = api.time() as f32;
             let (fx, env) = api.efx();
             self.particleman.smoke_pop(fx, env, time, args.origin());
             return;
         }
+        // Where the puffing grenade went off is in its angles (`m_vSmokeDetonate`).
+        self.smokes.puffed(if args.angles() == [0.0; 3] { args.origin() } else { args.angles() });
         let mut d = [args.fparam1(), args.fparam2(), args.iparam1() as f32 / 100.0];
         let (grey, speed) = {
             let fx = api.efx().0;
@@ -887,23 +941,23 @@ fn shell_info(
     (shell_velocity, shell_origin)
 }
 
+/// The type of the texture named `texture`, its animation's and its kind's marks left out.
+pub fn surface_type(api: &dyn EventApi, texture: &str) -> u8 {
+    let mut name = texture;
+    if name.starts_with(['+', '-']) {
+        name = name.get(2..).unwrap_or("");
+    }
+    if name.starts_with(['~', '{', ' ', '!']) {
+        name = name.get(1..).unwrap_or("");
+    }
+    api.texture_type(&gs_common::bytestr::truncate_encoded(name, 12))
+}
+
 /// `EV_HLDM_PlayTextureSound`: the impact material sound; returns the texture type.
 fn play_texture_sound(api: &mut dyn EventApi, _idx: i32, tr: &PmTrace, src: Vec3, end: Vec3, bullet: i32) -> u8 {
     let ent = index_from_trace(api, tr);
     let tex_type = if ent == 0 {
-        match api.trace_texture(tr.ent, src, end) {
-            Some(tex) => {
-                let mut name = tex.as_str();
-                if name.starts_with(['+', '-']) {
-                    name = name.get(2..).unwrap_or("");
-                }
-                if name.starts_with(['~', '{', ' ', '!']) {
-                    name = name.get(1..).unwrap_or("");
-                }
-                api.texture_type(&gs_common::bytestr::truncate_encoded(name, 12))
-            }
-            None => 0,
-        }
+        api.trace_texture(tr.ent, src, end).map_or(0, |t| surface_type(api, &t))
     } else if api.entity_eflags(ent) & 2 != 0 {
         b'F'
     } else {
@@ -946,11 +1000,14 @@ fn damage_decal(api: &mut dyn EventApi, pe: &Physent) -> String {
     }
 }
 
-/// `EV_HLDM_GunshotDecalTrace`: impact particles, a ricochet half the time, the decal.
-fn gunshot_decal_trace(api: &mut dyn EventApi, tr: &PmTrace, decal: &str, tex: u8) {
+/// `EV_HLDM_GunshotDecalTrace`: impact `particles` (but where the host shows the impacts), a
+/// ricochet half the time, the decal.
+fn gunshot_decal_trace(api: &mut dyn EventApi, tr: &PmTrace, decal: &str, tex: u8, particles: bool) {
     let r = {
         let fx = api.efx().0;
-        fx.bullet_impact_particles(tr.endpos);
+        if particles {
+            fx.bullet_impact_particles(tr.endpos);
+        }
         fx.random_long(0, 0x7FFF)
     };
     if r <= 16382 {
@@ -1222,4 +1279,144 @@ fn fire_spec(name: &str) -> Option<(Weapon, Anim, Sound)> {
         ),
         _ => return Option::None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::particleman::tests::{Floor, input};
+    use gs_effects::EngineRng;
+
+    /// An engine of nothing but the effects, at `time`.
+    struct Engine {
+        fx: Effects,
+        env: Floor,
+        time: f64,
+    }
+
+    impl EventApi for Engine {
+        fn max_clients(&self) -> i32 {
+            32
+        }
+        fn is_local(&self, _: i32) -> bool {
+            false
+        }
+        fn local_viewheight(&self) -> Vec3 {
+            [0.0; 3]
+        }
+        fn time(&self) -> f64 {
+            self.time
+        }
+        fn find_model_index(&self, _: &str) -> i32 {
+            0
+        }
+        fn entity_eflags(&self, _: i32) -> i32 {
+            0
+        }
+        fn view_model_attachments(&self) -> [Vec3; 4] {
+            [[0.0; 3]; 4]
+        }
+        fn muzzle_flash(&mut self) {}
+        fn weapon_animation(&mut self, _: i32, _: i32) {}
+        fn play_sound(&mut self, _: i32, _: Vec3, _: i32, _: &str, _: f32, _: f32, _: i32, _: i32) {}
+        fn stop_sound(&mut self, _: i32, _: i32, _: &str) {}
+        fn set_solid_players(&mut self, _: i32) {}
+        fn pop_pm_states(&mut self) {}
+        fn player_trace(&self, _: Vec3, end: Vec3, _: i32) -> PmTrace {
+            PmTrace { allsolid: false, startsolid: false, inopen: true, inwater: false, fraction: 1.0, endpos: end, plane_normal: [0.0; 3], plane_dist: 0.0, ent: -1, deltavelocity: [0.0; 3], hitgroup: 0 }
+        }
+        fn physent(&self, _: i32) -> Option<Physent> {
+            None
+        }
+        fn trace_texture(&self, _: i32, _: Vec3, _: Vec3) -> Option<String> {
+            None
+        }
+        fn texture_type(&self, _: &str) -> u8 {
+            b'C'
+        }
+        fn decal_shoot(&mut self, _: &str, _: i32, _: Vec3) {}
+        fn remove_all_decals(&mut self) {}
+        fn efx(&mut self) -> (&mut Effects, &dyn Env) {
+            (&mut self.fx, &self.env)
+        }
+    }
+
+    fn engine() -> Engine {
+        Engine { fx: Effects::new(&[0; 768], EngineRng::new(1)), env: Floor { sky_above: true }, time: 10.0 }
+    }
+
+    /// The detonation at `at`, and the puff of a grenade that went off there and rolled away.
+    fn detonation(at: Vec3) -> EventArgs {
+        let mut args = EventArgs::default();
+        args.set_origin(at);
+        args.set_iparam2(1);
+        args
+    }
+
+    fn puff(at: Vec3) -> EventArgs {
+        let mut args = EventArgs::default();
+        args.set_origin([at[0] - 230.0, at[1] + 180.0, 0.0]);
+        args.set_angles(at);
+        args.set_iparam2(4);
+        args
+    }
+
+    const SMOKE: &str = "events/createsmoke.sc";
+    const RESET: &str = "events/decal_reset.sc";
+    const A: Vec3 = [400.0, 0.0, 32.0];
+    const B: Vec3 = [600.0, 100.0, 32.0];
+
+    fn standing(events: &ClientEvents) -> Vec<Vec3> {
+        events.smokes.standing().iter().map(|s| s.origin).collect()
+    }
+
+    #[test]
+    fn a_new_round_clears_the_smokes_but_those_of_after_it() {
+        let (mut events, mut engine) = (ClientEvents::default(), engine());
+        events.fire(&mut engine, SMOKE, &detonation(A));
+        events.fire(&mut engine, RESET, &EventArgs::default());
+        assert!(standing(&events).is_empty() && events.particleman.is_empty());
+        // One gone off after the reset, in the same frame.
+        events.fire(&mut engine, SMOKE, &detonation(A));
+        events.fire(&mut engine, RESET, &EventArgs::default());
+        events.fire(&mut engine, SMOKE, &detonation(B));
+        assert_eq!(standing(&events), [B]);
+        assert!(!events.particleman.is_empty(), "its cloud too");
+    }
+
+    #[test]
+    fn a_puff_tells_of_the_smoke_where_its_grenade_went_off() {
+        let (mut events, mut engine) = (ClientEvents::default(), engine());
+        events.fire(&mut engine, SMOKE, &puff(A));
+        events.fire(&mut engine, SMOKE, &puff(A));
+        assert_eq!(standing(&events), [A], "not where it rolled to");
+        assert!(events.particleman.is_empty(), "the original has no cloud of it");
+        events.fire(&mut engine, SMOKE, &detonation(B));
+        events.fire(&mut engine, SMOKE, &puff(B));
+        assert_eq!(standing(&events), [A, B]);
+    }
+
+    #[test]
+    fn the_cloud_shows_of_every_smoke_no_one_else_draws() {
+        let (mut events, mut engine) = (ClientEvents::default(), engine());
+        // Seventeen in a row, in view: the host draws the first sixteen its own way.
+        let row: Vec<Vec3> = (0..17).map(|k| [500.0 + 10.0 * k as f32, 0.0, 0.0]).collect();
+        for &at in &row {
+            events.fire(&mut engine, SMOKE, &detonation(at));
+        }
+        assert_eq!(standing(&events), row);
+        let mut shown = |elsewhere: &[Vec3], time: f32| {
+            events.particleman.drawn_elsewhere = elsewhere.to_vec();
+            events.particleman.update(&mut engine.fx, &engine.env, &input(time)).len()
+        };
+        shown(&row, 10.01);
+        assert_eq!(shown(&row, 10.02), 0);
+        let one = shown(&row[..16], 10.03);
+        assert!(one > 0);
+        assert_eq!(shown(&[], 10.04), 17 * one, "back in the first frame no one draws them");
+        // A map view or an inset shows them all, the host's marked.
+        events.particleman.drawn_elsewhere = row[..16].to_vec();
+        let all = events.particleman.update(&mut engine.fx, &engine.env, &crate::particleman::FrameInput { elsewhere_too: true, ..input(10.05) });
+        assert_eq!((all.len(), all.iter().filter(|q| q.elsewhere).count()), (17 * one, 16 * one));
+    }
 }

@@ -32,12 +32,14 @@ impl Running {
                     self.replay = None;
                     self.angles = Vec3::ZERO;
                     self.studio.new_level();
-                    self.studio_handles.clear();
-                    self.registry.clear();
+                    self.models.clear();
                     self.effects.clear();
+                    self.flashes = flash::Flashes::default();
+                    self.fights = crate::fights::Fights::default();
+                    self.exploded.clear();
                     // CHud::VidInit → ResetParticles.
                     self.client_events.particleman.reset();
-                    self.pvs.clear();
+                    self.client_events.smokes.clear();
                     self.renderer.clear_models();
                     // CL_ParseServerInfo: r_decals = mp_decals in multiplayer, sp_decals otherwise.
                     let source = if info.maxclients > 1 { "mp_decals" } else { "sp_decals" };
@@ -57,33 +59,18 @@ impl Running {
                 }
                 ClientEvent::NewMap(map) => self.load_map(&map),
                 ClientEvent::EnteredGame => {
-                    let t = self.realtime;
-                    self.entered = Some(t);
+                    let now = self.clock.realtime;
+                    self.entered = Some(now);
                     // SCR_EndLoadingPlaque → Con_ClearNotify.
                     notify::clear_notify();
-                    self.in_game_since = Some(t);
-                    self.next_command_at = t + 1.0;
+                    self.script.enter(now);
                     if self.map.is_none()
                         && let Some(map) = self.client.server_info().map(|i| i.map_model.clone())
                     {
                         self.load_map(&map);
                     }
                     let world = self.client.world().cloned();
-                    self.registry.load(&self.fs, &mut self.renderer, self.client.level(), world.as_deref());
-                    // Mod_LoadStudioModel uploads a precached model's textures at registration;
-                    // uploading them at its first draw instead dropped frames mid-fight.
-                    let models: Vec<Arc<StudioModel>> = self.client.level().studio.iter().flatten().cloned().collect();
-                    for model in models {
-                        let key = Arc::as_ptr(&model) as usize;
-                        if !self.studio_handles.contains_key(&key) {
-                            let handle = self.renderer.upload_studio(model.clone());
-                            self.studio_handles.insert(key, (model, handle));
-                        }
-                    }
-                    // The renderer's level sprites are gone: the overview's map image too, the
-                    // plugins' white texel.
-                    self.overview_sprite = None;
-                    self.plugin_white = None;
+                    self.models.load(&self.fs, &mut self.renderer, self.client.level(), world.as_deref());
                     self.hud.overview_level_loaded();
                     if let Some(audio) = &mut self.audio {
                         audio.precache(&self.client.level().sounds);
@@ -101,20 +88,20 @@ impl Running {
                 ClientEvent::StuffText(text) => {
                     log::debug!("[stufftext] {}", text.trim_end());
                     // The plugins' say over it first (not in a playback: a demo's is its own).
-                    let text = if self.client.demo_playing() { text } else { self.plugins.server_text(&self.console.cvars, text, self.entered.map(|at| (self.realtime - at) as f32)) };
+                    let text = if self.client.demo_playing() { text } else { self.plugins.server_text(&self.console.cvars, text, self.entered.map(|at| (self.clock.realtime - at) as f32)) };
                     if text.is_empty() {
                         continue;
                     }
-                    // ValidStuffText's single-player bypass is off in a playback.
-                    let single_player = self.client.protocol().maxclients == 1 && !self.client.demo_playing();
-                    let policy = StuffPolicy { single_player, ..StuffPolicy::default() };
                     let (console, mut host) = self.console_host();
-                    console.stuff_text(&mut host, &text, policy);
+                    console.stuff_text(&mut host, &text, StuffPolicy::default());
                 }
                 ClientEvent::Disconnected(reason) => {
                     println!("Disconnected: {reason}");
-                    // CL_Disconnect → CL_ClearState: cl.viewangles back to zero.
+                    self.news.now.left.clone_from(&reason);
+                    // CL_Disconnect → CL_ClearState: cl.viewangles back to zero, cl.paused (which
+                    // would keep a paused server's silence in the menu).
                     self.angles = Vec3::ZERO;
+                    self.paused = false;
                     if let Some(audio) = &mut self.audio {
                         audio.stop_all();
                     }
@@ -146,7 +133,7 @@ impl Running {
                 ClientEvent::AddText(text) => self.console.add_text(&text),
                 ClientEvent::CustomizationRemoved(slot) => self.renderer.remove_custom_decals(slot),
                 // Con_NPrintf: four seconds, white.
-                ClientEvent::NPrintf { slot, text } => self.nprint.nxprintf(slot, 4.0, [1.0, 1.0, 1.0], &text, self.realtime),
+                ClientEvent::NPrintf { slot, text } => self.nprint.nxprintf(slot, 4.0, [1.0, 1.0, 1.0], &text, self.clock.realtime),
                 // svc_director → HUD_DirectorMessage.
                 ClientEvent::Message(ServerMessage::Director(data)) => {
                     let (hud, mut eng) = self.hud_host();
@@ -159,6 +146,9 @@ impl Running {
                 }
                 ClientEvent::Message(ServerMessage::UserMessage { name, data, .. }) => {
                     log::debug!("usermsg {name} {data:?}");
+                    let cd = &self.client.protocol().current_frame().clientdata;
+                    self.fights.message(&name, &data, self.local_player(), [cd.iuser1(), cd.iuser2(), cd.iuser3()]);
+                    self.news.message(&name, &data);
                     let handled = {
                         let (hud, mut eng) = self.hud_host();
                         hud.msg(&name, &data, &mut eng)
@@ -166,7 +156,7 @@ impl Running {
                     match name.as_str() {
                         "ShadowIdx" => {
                             if let Some(&b) = data.first_chunk::<4>() {
-                                self.shadow_sprite = i32::from_le_bytes(b);
+                                self.models.shadow_sprite = i32::from_le_bytes(b);
                             }
                         }
                         // CHudSpectator::DeathMessage: the local player's death gets the
@@ -184,7 +174,7 @@ impl Running {
                             }
                         }
                         "Brass" | "ClCorpse" => {
-                            let env = ClientEnv { registry: &self.registry, client: &self.client, pvs: &self.pvs };
+                            let env = self.models.env(&self.client);
                             let (viewheight, attachments) = (self.client.sim().viewheight, self.view_attachments());
                             let mut host = EventHost::new(&self.client, &mut self.effects, env, viewheight, attachments);
                             host.solid_players = self.console.cvars.value("cl_solid_players") != 0.0;
@@ -201,7 +191,7 @@ impl Running {
                         // CHud::MsgFunc_InitHUD → CEnvironment::Initialize.
                         "InitHUD" => {
                             let styles = [gs_render::camera::NORMAL_STYLE; 64];
-                            let host = ParticleHost { env: ClientEnv { registry: &self.registry, client: &self.client, pvs: &self.pvs }, styles: &styles };
+                            let host = ParticleHost { env: self.models.env(&self.client), styles: &styles };
                             let cl_weather = self.console.cvars.value("cl_weather");
                             self.client_events.environment.initialize(&mut self.effects, &host, self.client.time() as f32, cl_weather);
                         }
@@ -209,12 +199,28 @@ impl Running {
                         _ => log::trace!("unhandled user message {name}"),
                     }
                 }
+                // The engine's own message, which the HUD never hears; the plugins do.
+                ClientEvent::ScreenFade(data) => {
+                    let (hud, mut eng) = self.hud_host();
+                    cs_client::hud::HudEngine::user_message(&mut eng, hud, "ScreenFade", &data);
+                    self.flashes.fade(&data);
+                }
                 ClientEvent::Message(ServerMessage::TempEntity(te)) => {
                     log::debug!("{te:?}");
-                    let te = self.grenade_explosion(te).and_then(|te| self.blood(te));
-                    let env = ClientEnv { registry: &self.registry, client: &self.client, pvs: &self.pvs };
+                    match te {
+                        gs_protocol::messages::TempEntity::BloodSprite { origin, scale, .. } => self.fights.bled(origin, scale),
+                        gs_protocol::messages::TempEntity::DLight { origin, color, .. } => self.flashes.light(origin, color, self.clock.realtime),
+                        // A server's own cloud for a smoke grenade.
+                        gs_protocol::messages::TempEntity::FireField { origin, radius, model, duration, .. }
+                            if self.client.level().model_name(i32::from(model)).is_some_and(|sprite| cs_client::smokes::is_cloud(sprite, radius)) =>
+                        {
+                            self.client_events.smokes.field(origin, duration);
+                        }
+                        _ => {}
+                    }
+                    let te = self.grenade_explosion(te).and_then(|te| self.blood(te)).and_then(|te| self.spark(te));
                     if let Some(te) = te {
-                        self.effects.temp_entity(&env, &te);
+                        self.effects.temp_entity(&self.models.env(&self.client), &te);
                     }
                 }
                 ClientEvent::Message(ServerMessage::Particle { origin, dir, count, color }) => {
@@ -235,17 +241,19 @@ impl Running {
                     }
                 }
                 ClientEvent::Message(ServerMessage::Sound(s)) => {
-                    // A flashbang goes off with one of its two sounds, at the grenade.
                     if let gs_protocol::messages::SoundName::Precache(index) = s.sound
-                        && self.client.level().sounds.get(usize::from(index)).and_then(Option::as_deref).is_some_and(|name| FLASHBANG_SOUNDS.iter().any(|f| name.eq_ignore_ascii_case(f)))
-                        && (self.plugins.takes(cs_plugin::Takeover::GrenadeExplosions) || self.plugins.takes(cs_plugin::Takeover::ScreenFlash))
+                        && let Some(name) = self.client.level().sounds.get(usize::from(index)).and_then(Option::as_deref)
                     {
-                        let detonation = self.detonation(cs_plugin::Grenade::Flashbang, s.origin);
-                        self.detonations.push(detonation);
+                        self.fights.heard(name, usize::from(s.entity), s.origin, self.local_player());
+                        // A flashbang goes off with one of its two sounds, at the grenade.
+                        if FLASHBANG_SOUNDS.iter().any(|f| name.eq_ignore_ascii_case(f)) {
+                            self.flashes.hear(self.clock.realtime);
+                            self.flash_shown(s.origin);
+                        }
                     }
                     if let Some(audio) = &mut self.audio {
                         audio.precache(&self.client.level().sounds);
-                        audio.server_sound(&s);
+                        audio.server_sound(&s, sound_on(&self.client, usize::from(s.entity)));
                     }
                 }
                 ClientEvent::Message(ServerMessage::SpawnStaticSound(s)) => {
@@ -304,6 +312,9 @@ impl Running {
                 ClientEvent::Message(msg) => log::trace!("{msg:?}"),
             }
         }
+        self.unheard_flash();
+        let acked = self.client.netchan().map_or(0, |chan| chan.incoming_acknowledged);
+        self.fights.settle(acked, self.clock.realtime, self.local_player(), &|player| self.client.player_in_view(player).map(|e| e.curstate.origin()));
         let (set, add_yaw) = self.client.take_view_angles();
         if let Some(a) = set {
             self.angles = Vec3::from(a);
@@ -315,8 +326,7 @@ impl Running {
     /// segment actions).
     fn demo_item(&mut self, item: DemoItem) {
         match item {
-            // CL_FilteredCmdAllowed (no single-player bypass in a playback), then the filtered
-            // buffer.
+            // CL_FilteredCmdAllowed, then the filtered buffer.
             DemoItem::Command(text) => {
                 let policy = StuffPolicy { filter: self.console.cvars.value("cl_filterstuffcmd") > 0.0, ..StuffPolicy::default() };
                 if gs_console::stufftext::valid_stuff_text(&text, policy) {
@@ -384,6 +394,9 @@ impl Running {
 /// first 20 above the grenade, and how long after and how far under it its smoke puff comes
 /// (`Smoke3_C`: 0.55 s, 5 under).
 const HE_SPRITES: [&str; 2] = ["sprites/fexplo.spr", "sprites/eexplo.spr"];
+/// The grenade's entity, which the packets have to its last moment.
+const HE_MODEL: &str = "models/w_hegrenade.mdl";
+const HE_LAST_SEEN: f32 = 0.3;
 const HE_SPRITE_ABOVE: f32 = 20.0;
 const HE_SMOKE: (f64, f32) = (1.0, 8.0);
 /// Its second sprite comes with the first (the same message), up to 64 off it across and 35
@@ -410,23 +423,84 @@ const BOMB_SPREAD: [f32; 2] = [512.0, 10.0];
 const BOMB_MODEL: &str = "models/w_c4.mdl";
 const BOMB_REACH: f32 = 1024.0;
 const BOMB_SMOKE: (f64, f32) = (1.5, 64.0);
+/// What `entity` is, for the plugins' sounds in place of the engine's.
+fn sound_on(client: &gs_client::Client, entity: usize) -> cs_plugin::SoundOn<'_> {
+    let (level, proto) = (client.level(), client.protocol());
+    let Some(state) = client.entities().get(entity).map(|e| &e.curstate).filter(|_| entity > 0) else { return cs_plugin::SoundOn::default() };
+    if entity <= usize::from(proto.maxclients) {
+        let local = entity == usize::from(proto.playernum) + 1;
+        let own = local.then(|| &proto.current_frame().clientdata);
+        return cs_plugin::SoundOn { weapon: level.model_name(state.weaponmodel()), fov: own.map(|cd| cd.fov()), carries: own.map(|cd| cd.weapons() as u32), ..Default::default() };
+    }
+    let model = level.model_name(state.modelindex()).and_then(|n| n.strip_prefix('*')).and_then(|n| n.parse().ok());
+    let Some(texture) = model.and_then(|m| client.world()?.model_texture(m)) else { return cs_plugin::SoundOn::default() };
+    // The name as `EV_HLDM_PlayTextureSound` looks it up.
+    let name = if texture.starts_with(['+', '-']) { texture.get(2..).unwrap_or("") } else { texture };
+    let name = name.strip_prefix(['~', '{', ' ', '!']).unwrap_or(name);
+    let material = client.texture_type(&gs_common::bytestr::truncate_encoded(name, 12));
+    let moved = proto.baselines.get(entity).map_or(0.0, |b| {
+        let units = (0..3).map(|i| (state.origin()[i] - b.origin()[i]).abs());
+        let degrees = (0..3).map(|i| (state.angles()[i] - b.angles()[i]).rem_euclid(360.0)).map(|d| d.min(360.0 - d));
+        units.chain(degrees).fold(0.0, f32::max)
+    });
+    cs_plugin::SoundOn { material: Some(material), moved, ..Default::default() }
+}
+
 /// `CGrenade::Explode`'s sounds of a flashbang.
 const FLASHBANG_SOUNDS: [&str; 2] = ["weapons/flashbang-1.wav", "weapons/flashbang-2.wav"];
 /// `CBaseGrenade::Detonate`'s trace for the ground under a grenade: from 8 above it, 32 down.
 const GROUND_TRACE: (f32, f32) = (8.0, 32.0);
 
-/// An explosion a plugin draws: where its first sprite was, when, and whether the bomb's.
+/// An explosion of late: where its first sprite was, when, whether the bomb's, and whether a
+/// plugin draws it.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Exploded {
     at: [f32; 3],
     when: f64,
     bomb: bool,
+    drawn: bool,
+}
+
+/// The showers of sparks an explosion throws up (`spark_shower`, up to three of a grenade's, the
+/// bomb's or an `env_explosion`'s): each sparks (`TE_SPARKS`) every tenth of a second for 1.5 s
+/// at most, thrown off at up to 530 units a second and falling at half the gravity.
+const SHOWER_LASTS: f64 = 1.8;
+const SHOWER_SPEED: f32 = 530.0;
+const SHOWER_FALL: f32 = 200.0;
+const SHOWER_SLACK: f32 = 64.0;
+
+impl Exploded {
+    /// The sparks that fly at `origin` `now` are of a shower it threw up.
+    fn threw(&self, origin: [f32; 3], now: f64) -> bool {
+        let since = now - self.when;
+        let t = since.max(0.0) as f32;
+        since < SHOWER_LASTS && Vec3::from(origin).distance(Vec3::from(self.at)) <= SHOWER_SPEED * t + SHOWER_FALL * t * t + SHOWER_SLACK
+    }
 }
 
 impl Running {
+    /// The local player's number.
+    pub(super) fn local_player(&self) -> usize {
+        usize::from(self.client.protocol().playernum) + 1
+    }
+
+    /// Who threw the HE grenade that goes off `at` (its entity's owner), when its entity, in the
+    /// packets still, is near.
+    fn grenade_owner(&self, at: [f32; 3]) -> Option<usize> {
+        let (level, entities) = (self.client.level(), self.client.entities());
+        let now = self.client.time() as f32;
+        (1..entities.num_entities())
+            .filter_map(|i| Some(&entities.get(i)?.curstate))
+            .filter(|e| now - e.msg_time() < HE_LAST_SEEN && level.model_name(e.modelindex()).is_some_and(|m| m.eq_ignore_ascii_case(HE_MODEL)))
+            .map(|e| (Vec3::from(e.origin()).distance(Vec3::from(at)), e.owner()))
+            .filter(|(off, _)| *off < HE_SECOND.1)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .and_then(|(_, owner)| usize::try_from(owner).ok())
+    }
+
     /// A grenade's detonation at `origin` for the plugins: the ground under it and whether it
     /// is in water.
-    fn detonation(&self, grenade: cs_plugin::Grenade, origin: [f32; 3]) -> cs_plugin::Detonation {
+    pub(super) fn detonation(&self, grenade: cs_plugin::Grenade, origin: [f32; 3]) -> cs_plugin::Detonation {
         let start = [origin[0], origin[1], origin[2] + GROUND_TRACE.0];
         let end = [start[0], start[1], start[2] - GROUND_TRACE.1];
         let ground = self.client.trace_hit_texture(0, start, end).map_or(0, |name| self.client.texture_type(&name));
@@ -468,52 +542,83 @@ impl Running {
         self.client.trace(exploded, under, 2, gs_pmove::trace::trace_flags::STUDIO_IGNORE).filter(|tr| tr.fraction < 1.0 && !tr.startsolid).map_or(exploded, |tr| tr.endpos)
     }
 
-    /// `te` as the engine still shows it where a plugin draws an explosion (an HE grenade's,
-    /// the bomb's; [`cs_plugin::Plugin::explosion`], asked at its first sprite): an HE
-    /// grenade's explosions without their sprites, lights and particles (scale 0:
-    /// `R_Explosion` then only sounds), the bomb's sprites not at all; the first noted for the
-    /// plugins; their smoke puffs and scorch not at all.
-    fn grenade_explosion(&mut self, te: gs_protocol::messages::TempEntity) -> Option<gs_protocol::messages::TempEntity> {
-        use gs_protocol::messages::TempEntity as T;
-        if !self.plugins.takes(cs_plugin::Takeover::GrenadeExplosions) {
+    /// `te` as the engine still shows it where a plugin shows the electric sparks: they not at
+    /// all, their place noted. An explosion's showers of sparks are no electric ones: they go
+    /// with it, the engine's with the engine's.
+    fn spark(&mut self, te: gs_protocol::messages::TempEntity) -> Option<gs_protocol::messages::TempEntity> {
+        let gs_protocol::messages::TempEntity::Sparks { origin } = te else { return Some(te) };
+        let now = self.client.time();
+        if let Some(explosion) = self.exploded.iter().find(|e| e.threw(origin, now)) {
+            return (!explosion.drawn).then_some(te);
+        }
+        if !self.plugins.takes(cs_plugin::Takeover::Sparks) {
             return Some(te);
         }
+        self.happened.sparks.push(origin);
+        None
+    }
+
+    /// `te` as the engine still shows it where a plugin draws an explosion (an HE grenade's,
+    /// the bomb's; [`cs_plugin::Plugin::explosion`], asked at its first sprite): an HE
+    /// grenade's explosions without their sprites and particles (scale 0: `R_Explosion` then
+    /// only sounds) but with their dynamic lights, the bomb's sprites not at all (its first
+    /// lights as such an explosion does: not in the original, whose bomb goes off without a
+    /// light); the first noted for the plugins; their smoke puffs and scorch not at all. Every
+    /// explosion is noted for its sparks ([`Running::spark`]).
+    fn grenade_explosion(&mut self, te: gs_protocol::messages::TempEntity) -> Option<gs_protocol::messages::TempEntity> {
+        use gs_protocol::messages::TempEntity as T;
+        let takes = self.plugins.takes(cs_plugin::Takeover::GrenadeExplosions);
         let now = self.client.time();
-        self.exploded.retain(|e| now - e.when < HE_SMOKE.0.max(BOMB_SMOKE.0));
-        let near = |e: &Exploded, origin: [f32; 3], across: f32, up: f32| (0..2).all(|k| (origin[k] - e.at[k]).abs() <= across) && (origin[2] - e.at[2]).abs() <= up;
+        self.exploded.retain(|e| now - e.when < SHOWER_LASTS);
+        let near = |e: &Exploded, origin: [f32; 3], across: f32, up: f32| e.drawn && (0..2).all(|k| (origin[k] - e.at[k]).abs() <= across) && (origin[2] - e.at[2]).abs() <= up;
         match te {
             T::Explosion { origin, sprite, frame_rate, flags, .. } => {
                 let name = self.client.level().model_name(i32::from(sprite));
-                let Some(which) = HE_SPRITES.iter().position(|s| name.is_some_and(|n| n.eq_ignore_ascii_case(s))) else { return Some(te) };
-                if which == 0 {
+                let which = HE_SPRITES.iter().position(|s| name.is_some_and(|n| n.eq_ignore_ascii_case(s)));
+                let drawn = if which == Some(1) {
+                    self.exploded.iter().any(|e| !e.bomb && now - e.when < HE_SECOND.0 && near(e, origin, HE_SECOND.1, HE_SECOND.1))
+                } else {
                     let at = [origin[0], origin[1], origin[2] - HE_SPRITE_ABOVE];
-                    let detonation = self.detonation(cs_plugin::Grenade::Explosive, self.grenade_rest(at));
-                    if !self.plugins.explosion(&detonation) {
-                        return Some(te);
+                    if which == Some(0)
+                        && let Some(owner) = self.grenade_owner(at)
+                    {
+                        self.fights.blast(at, owner, self.clock.realtime);
                     }
-                    self.detonations.push(detonation);
-                    self.exploded.push(Exploded { at, when: now, bomb: false });
-                } else if !self.exploded.iter().any(|e| !e.bomb && now - e.when < HE_SECOND.0 && near(e, origin, HE_SECOND.1, HE_SECOND.1)) {
+                    let detonation = (takes && which == Some(0)).then(|| self.detonation(cs_plugin::Grenade::Explosive, self.grenade_rest(at))).filter(|d| self.plugins.explosion(d));
+                    self.exploded.push(Exploded { at, when: now, bomb: false, drawn: detonation.is_some() });
+                    detonation.map(|d| self.happened.detonations.push(d)).is_some()
+                };
+                if !drawn {
                     return Some(te);
                 }
+                self.effects.explosion_lights(origin, i32::from(flags));
                 Some(T::Explosion { origin, sprite, scale: 0.0, frame_rate, flags })
             }
             T::Sprite { origin, sprite, brightness, .. } => {
                 let name = self.client.level().model_name(i32::from(sprite)).map(str::to_ascii_lowercase);
                 let Some(name) = name.filter(|n| BOMB_SPRITES.contains(&n.as_str())) else { return Some(te) };
                 if name == BOMB_FIRST.0 && brightness == BOMB_FIRST.1 {
-                    let detonation = self.detonation(cs_plugin::Grenade::Bomb, self.bomb_rest(origin));
-                    if !self.plugins.explosion(&detonation) {
-                        return Some(te);
-                    }
-                    self.detonations.push(detonation);
-                    self.exploded.push(Exploded { at: [origin[0], origin[1], origin[2] + BOMB_BELOW], when: now, bomb: true });
+                    let detonation = takes.then(|| self.detonation(cs_plugin::Grenade::Bomb, self.bomb_rest(origin))).filter(|d| self.plugins.explosion(d));
+                    self.exploded.push(Exploded { at: [origin[0], origin[1], origin[2] + BOMB_BELOW], when: now, bomb: true, drawn: detonation.is_some() });
+                    let Some(detonation) = detonation else { return Some(te) };
+                    // Where the bomb is, as far over it as a grenade's first sprite is over its
+                    // explosion: the bomb's own is out of its lights' reach of the ground.
+                    let [x, y, z] = detonation.origin;
+                    self.happened.detonations.push(detonation);
+                    self.effects.explosion_lights([x, y, z + HE_SPRITE_ABOVE], 0);
                     return None;
                 }
                 let theirs = self.exploded.iter().any(|e| e.bomb && now - e.when < HE_SECOND.0 && near(e, origin, BOMB_SPREAD[0] + 1.0, BOMB_SPREAD[1] + BOMB_BELOW + 1.0));
                 (!theirs).then_some(te)
             }
-            T::Smoke { origin, .. } if self.exploded.iter().any(|e| if e.bomb { now - e.when < BOMB_SMOKE.0 && near(e, origin, BOMB_SMOKE.1, BOMB_SMOKE.1) } else { near(e, origin, HE_SMOKE.1, HE_SMOKE.1) }) => None,
+            T::Smoke { origin, .. }
+                if self.exploded.iter().any(|e| {
+                    let (lasts, reach) = if e.bomb { BOMB_SMOKE } else { HE_SMOKE };
+                    now - e.when < lasts && near(e, origin, reach, reach)
+                }) =>
+            {
+                None
+            }
             // Their scorch marks, where the plugin places the world's decals: its own
             // explosions leave theirs.
             T::WorldDecal { origin, texture } | T::Decal { origin, texture, .. }
@@ -525,5 +630,23 @@ impl Running {
             }
             other => Some(other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_explosions_sparks_are_told_from_a_wires() {
+        // An HE grenade of a recorded match, and sparks of its showers.
+        let e = Exploded { at: [1310.9, 2900.1, 173.6], when: 183.67, bomb: false, drawn: true };
+        assert!(e.threw([1312.1, 2900.5, 216.4], 183.77));
+        assert!(e.threw([1419.4, 2921.0, 435.5], 184.875) && e.threw([1293.1, 2787.9, 401.3], 184.875));
+        // The server's clock pulled back meanwhile.
+        assert!(e.threw([1312.1, 2900.5, 216.4], 183.6));
+        // A wire sparking across the yard then, and one right there later.
+        assert!(!e.threw([1310.0, 1900.0, 173.0], 184.0));
+        assert!(!e.threw([1310.0, 2900.0, 173.0], 185.6));
     }
 }

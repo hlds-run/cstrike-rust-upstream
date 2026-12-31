@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 chrono.workspace = true
+cs-plugin-file.workspace = true
 gs-common.workspace = true
 gs-console.workspace = true
 gs-formats.workspace = true

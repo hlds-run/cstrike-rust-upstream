@@ -55,8 +55,16 @@ fn visible_brush(e: &Entity) -> Option<BrushInstance> {
     if rendermode != 0 && renderamt == 0 {
         return None;
     }
-    let color = e.vec3("rendercolor").unwrap_or([255.0; 3]).map(|c| c.clamp(0.0, 255.0) as u8);
     let float = |key: &str| e.get(key).and_then(|v| v.trim().parse::<f32>().ok());
+    // `CFuncConveyor::UpdateSpeed`: its speed (100 without one) in sixteenths, in green and blue,
+    // red for backwards. Others' are 0 without the key, as the entity variable starts.
+    let color = if class == "func_conveyor" {
+        let speed = float("speed").filter(|s| *s != 0.0).unwrap_or(100.0);
+        let [high, low] = ((speed.abs() * 16.0) as u16).to_be_bytes();
+        [u8::from(speed < 0.0), high, low]
+    } else {
+        e.vec3("rendercolor").unwrap_or_default().map(|c| c.clamp(0.0, 255.0) as u8)
+    };
     // `CBaseDoor::KeyValue` (`func_door`, `func_water`, `func_door_rotating`): `pev->scale =
     // WaveHeight / 8`; any other's `scale` is the entity variable's.
     let wave = match class {
@@ -69,6 +77,7 @@ fn visible_brush(e: &Entity) -> Option<BrushInstance> {
         angles: e.vec3("angles").map_or(Vec3::ZERO, Vec3::from),
         rendermode: RenderMode::from_i32(rendermode),
         blend: if rendermode == 0 { 1.0 } else { renderamt.clamp(0, 255) as f32 / 255.0 },
+        frame: float("frame").unwrap_or(0.0),
         color,
         wave: wave.or_else(|| float("scale")).unwrap_or(0.0),
         elsewhere: false,

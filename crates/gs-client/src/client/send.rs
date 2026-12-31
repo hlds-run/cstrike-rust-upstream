@@ -14,7 +14,7 @@ use gs_world::World;
 
 use super::{
     BUILD_WITH_MORE_COMMANDS, CMD_SLOTS, Client, ClientEvent, CmdSlot, LEGACY_MAX_NEW_COMMANDS,
-    MOVE_MESSAGE_SIZE, State, UiEvent, voice_into_datagram,
+    MOVE_MESSAGE_SIZE, State, UiEvent, hang, voice_into_datagram,
 };
 use crate::postrun::PostRunCmd;
 use crate::predict::LocalState;
@@ -181,6 +181,24 @@ impl Client {
         self.startup_mark("end   CL_RegisterResources()");
     }
 
+    /// Not in the original: how long the server has acknowledged no new command, once that is
+    /// a hang ([`hang::Hang`]). A `fakelag` holds acknowledgements back by itself.
+    pub(super) fn hanging(&self) -> Option<f64> {
+        let chan = self.netchan.as_ref()?;
+        if self.state != State::Active
+            || self.proto.maxclients == 1
+            || self.choke > 0
+            || self.passive
+            || self.demo.playing()
+            || self.spectator()
+        {
+            return None;
+        }
+        let interval = |rate: f32| 1.0 / f64::from(rate.max(10.0));
+        let interval = interval(self.config.cmdrate) + interval(self.config.updaterate);
+        self.hang.quiet(chan.incoming_acknowledged, self.now, interval)
+    }
+
     /// Whether the current movement command can leave now rather than being held back.
     fn move_due(&self, sequence: u32, msec: u8, max_new: usize) -> bool {
         let Some(chan) = self.netchan.as_ref() else {
@@ -212,6 +230,7 @@ impl Client {
         let Some(chan) = self.netchan.as_mut() else {
             return;
         };
+        let heard = chan.last_received;
         chan.fragment_size = fragment_size;
         // A passive (multicast) client never transmits.
         if self.state == State::Connected && self.passive {
@@ -230,6 +249,7 @@ impl Client {
             }
             return;
         }
+        self.hang.acknowledged(chan.incoming_acknowledged, self.now);
         // The packet-loss estimate, once a second: dropped frames of the last 64.
         if self.now >= self.packet_loss_recalc {
             self.packet_loss_recalc = self.now + 1.0;
@@ -308,6 +328,23 @@ impl Client {
             lightlevel: self.light_level as u8,
             ..self.next_cmd
         };
+        // The frames before this one that share its command.
+        let mut held_switch = 0;
+        if self.shared_command.take() == Some(sequence) {
+            let held = &self.commands[(sequence & UPDATE_MASK) as usize];
+            held_switch = held.switch;
+            let cmd = &mut self.cl_cmd;
+            cmd.msec = cmd.msec.saturating_add(held.cmd.msec).min(hang::MAX_MSEC);
+            cmd.buttons |= held.cmd.buttons;
+            if cmd.impulse == 0 {
+                cmd.impulse = held.cmd.impulse;
+            }
+            if cmd.weaponselect == 0 {
+                cmd.weaponselect = held.cmd.weaponselect;
+            }
+        }
+        let hanging = self.hanging();
+        let shared = self.hang.waits(hanging, heard, self.now);
         let max_new = if self.build_num.unwrap_or(0) >= BUILD_WITH_MORE_COMMANDS {
             clc::MAX_MOVE_COMMANDS - usize::from(self.config.cmdbackup)
         } else {
@@ -319,6 +356,7 @@ impl Client {
                 && !self.passive
                 && !self.spectator()
                 && self.proto.delta(names::USERCMD).is_some()
+                && !shared
                 && self.move_due(sequence, msec, max_new)
         }) {
             let advance = target.wrapping_sub(sequence);
@@ -348,14 +386,23 @@ impl Client {
             None => self.cl_cmd,
         };
         let switch = std::mem::take(&mut self.next_switch);
-        let switch = if self.config.pred_fix { switch } else { 0 };
+        let switch = match switch {
+            _ if !self.config.pred_fix => 0,
+            0 => held_switch,
+            switch => switch,
+        };
+        // A command still shared with the next frames keeps its slot and its sequence; its
+        // effects run once, when it is made.
         self.commands[(sequence & UPDATE_MASK) as usize] = CmdSlot {
             cmd: self.cl_cmd,
             senttime: self.now as f32,
             wire,
             switch,
+            processedfuncs: shared,
+            heldback: shared,
             ..CmdSlot::default()
         };
+        self.shared_command = shared.then_some(sequence);
         // Neither prediction nor sending in a playback or while passive.
         if self.demo.playing() || self.passive {
             return;
@@ -363,6 +410,9 @@ impl Client {
         self.run_prediction(false, weapons);
         if self.config.cmdrate < 10.0 {
             self.engine_cvar_set("cl_cmdrate", "10");
+        }
+        if shared {
+            return;
         }
 
         // HLTV idle gate: nothing at all (no hold-back, no sequence) while the delta is
@@ -421,15 +471,16 @@ impl Client {
         if !spectator {
             clc::write_move(&mut w, &usercmd_delta, &cmds, backup, loss, sequence);
         }
-        // No acknowledgement for 63 commands and nothing heard for 15 s: the on-screen warning
-        // and a full update; otherwise the delta request.
+        // No acknowledgement for 63 commands (a hang makes fewer) and nothing heard for 15 s:
+        // the on-screen warning and a full update; otherwise the delta request.
         self.delta_sequence = None;
         if self.state == State::Active
             && self.signon == 2
-            && chan
-                .outgoing_sequence
-                .wrapping_sub(chan.incoming_acknowledged)
-                >= UPDATE_MASK
+            && (hanging.is_some()
+                || chan
+                    .outgoing_sequence
+                    .wrapping_sub(chan.incoming_acknowledged)
+                    >= UPDATE_MASK)
             && self.now - chan.last_received > 15.0
         {
             self.connection_problem = true;

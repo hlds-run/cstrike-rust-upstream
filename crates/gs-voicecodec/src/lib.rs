@@ -1,45 +1,48 @@
-//! Voice without a Steam client. hl.exe always runs under Steam, whose `ISteamUser` records,
+//! Voice in Steam's wire format. hl.exe always runs under Steam, whose `ISteamUser` records,
 //! encodes and decodes voice (`gs-steam`); this client also runs without one, and then speaks
-//! Steam's wire format itself, so servers and other players see no difference
-//! (docs/deviations.md): Steam's packet ([`packet`]) carrying Opus frames like Steam's encoder
-//! (24 kHz, 20 ms, sequence numbers for loss concealment), sent from the default input device;
-//! received Opus from Steam clients and the SILK that ReVoice transcodes old Speex clients'
-//! voice into are decoded per talker, the way ReVoice decodes them.
+//! the format itself, so servers and other players see no difference (docs/deviations.md):
+//! Steam's packet ([`packet`]) carrying Opus frames like Steam's (24 kHz, 20 ms, sequence
+//! numbers for loss concealment), sent from the default input device.
+//!
+//! What other players say is decoded here in either case ([`HeardHere`]): Opus from Steam
+//! clients and the SILK that ReVoice transcodes old Speex clients' voice into, per talker, the
+//! way ReVoice decodes them. A server passes on any bytes as a voice, so what reads them is
+//! this crate's own, in safe Rust ([`opus`], [`silk`]).
 
 mod capture;
-mod ffi;
+mod opus;
 mod packet;
+#[cfg(test)]
+mod recorded;
 pub mod resample;
+mod silk;
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
-use gs_sound::voice::VoiceCodec;
+use gs_sound::voice::{Microphone, VoiceCodec};
 
 use crate::capture::Capture;
-use crate::ffi::{OpusDecoder, OpusEncoder, SilkDecoder};
+use crate::opus::FRAME;
 use crate::packet::Payload;
 use crate::resample::{Resampler, to_i16};
 
-/// Steam's Opus voice rate and frame (Xash3D's `GS_DEFAULT_SAMPLE_RATE`, `GS_DEFAULT_FRAME_SIZE`).
+/// Steam's Opus voice rate (Xash3D's `GS_DEFAULT_SAMPLE_RATE`).
 const ENCODE_RATE: u16 = 24000;
-const FRAME: usize = 480;
-/// ReVoice's `VoiceEncoder_Opus` bitrate.
-const BITRATE: i32 = 32000;
+/// The bytes of a 20 ms frame, 48 kbit/s: what [`opus::Encoder`] needs to be as like the voice
+/// as the original's at Steam's 32 [measured: PESQ 4.45 both, 4.1 at 32].
+const FRAME_BYTES: usize = 120;
 /// The SteamID ReVoice writes into the packets it builds (there is no Steam account here).
 const STEAM_ID: u64 = 0x0110_0001_0000_0011;
 /// ReVoice's `MAX_OPUS_DATA_LEN`: it drops longer packets (and within it never rate-limits).
 const MAX_PACKET: usize = 960;
-/// Payload room left before another frame is encoded: its 4-byte header and twice a frame at
-/// the bitrate.
-const FRAME_ROOM: usize = 4 + 2 * (BITRATE as usize / 8 / 50);
+/// A frame in the payload: its length and sequence number, 2 bytes each, before it.
+const FRAME_ROOM: usize = 4 + FRAME_BYTES;
 /// The engine's voice rate (`g_VoiceSampleFormat`).
 const VOICE_RATE: u32 = 11025;
 /// Received voice decodes at 12 kHz (the codecs filter it) and is resampled to 11025 Hz.
-const DECODE_RATE: i32 = 12000;
-/// 20 ms and the longest Opus frame (120 ms) at the decode rate.
+const DECODE_RATE: u32 = 12000;
+/// 20 ms at the decode rate.
 const DECODE_FRAME: usize = 240;
-const DECODE_MAX_FRAME: usize = 1440;
 /// The most samples one packet decodes to (Xash3D's `GS_MAX_DECOMPRESSED_SAMPLES`).
 const MAX_DECODED: usize = 32768;
 /// ReVoice's `MAX_PACKET_LOSS`: lost frames concealed at most.
@@ -49,8 +52,8 @@ const END: u16 = 0xFFFF;
 
 /// One talker's decoders (Steam's `DecompressVoice` keeps them per sender too).
 struct Talker {
-    opus: OpusDecoder,
-    silk: SilkDecoder,
+    opus: opus::Decoder,
+    silk: silk::Decoder,
     /// `m_nDecodeSeq`: the Opus sequence number expected next.
     seq: u16,
     /// The last `PLT_SamplingRate` (silence counts are in its samples).
@@ -60,26 +63,26 @@ struct Talker {
     pcm: Vec<i16>,
 }
 
-/// `n` more samples at the decode rate made room for in `pcm` (`None` past the packet's cap).
-fn grow(pcm: &mut Vec<i16>, n: usize) -> Option<&mut [i16]> {
-    let at = pcm.len();
-    if at + n > MAX_DECODED {
-        return None;
-    }
-    pcm.resize(at + n, 0);
-    Some(&mut pcm[at..])
-}
-
 impl Talker {
-    fn new() -> Result<Self, String> {
-        Ok(Self {
-            opus: OpusDecoder::new(DECODE_RATE).map_err(|e| format!("opus_decoder_create: {e}"))?,
-            silk: SilkDecoder::new(DECODE_RATE).map_err(|e| format!("SKP_Silk_SDK_InitDecoder: {e}"))?,
+    fn new() -> Self {
+        Self {
+            opus: opus::Decoder::default(),
+            silk: silk::Decoder::default(),
             seq: 0,
             rate: ENCODE_RATE,
-            to_voice: Resampler::new(DECODE_RATE as u32, VOICE_RATE),
+            to_voice: Resampler::new(DECODE_RATE, VOICE_RATE),
             pcm: Vec::new(),
-        })
+        }
+    }
+
+    /// Whether the packet may still decode to `n` more samples.
+    fn room(&self, n: usize) -> bool {
+        self.pcm.len() + n <= MAX_DECODED
+    }
+
+    /// `n` samples of silence, as many as there is room for.
+    fn silence(&mut self, n: usize) {
+        self.pcm.resize((self.pcm.len() + n).min(MAX_DECODED), 0);
     }
 
     /// `VoiceEncoder_Opus::Decompress` with loss concealment: `[len][seq][frame]` until the
@@ -88,29 +91,34 @@ impl Talker {
         while let Some((len, rest)) = data.split_first_chunk::<2>() {
             let len = u16::from_le_bytes(*len);
             if len == END {
-                self.opus.reset();
+                self.opus = opus::Decoder::default();
                 self.seq = 0;
                 return;
             }
             let Some((seq, rest)) = rest.split_first_chunk::<2>() else { return };
             let seq = u16::from_le_bytes(*seq);
             if seq < self.seq {
-                self.opus.reset();
+                self.opus = opus::Decoder::default();
             } else {
                 for _ in 0..(seq - self.seq).min(MAX_LOSS) {
-                    let Some(out) = grow(&mut self.pcm, DECODE_FRAME) else { return };
-                    let n = self.opus.decode(None, out).unwrap_or(0);
-                    self.pcm.truncate(self.pcm.len() - DECODE_FRAME + n);
+                    if !self.room(DECODE_FRAME) {
+                        return;
+                    }
+                    self.opus.conceal(&mut self.pcm);
                 }
             }
             self.seq = seq.wrapping_add(1);
             let Some((frame, rest)) = rest.split_at_checked(usize::from(len)) else { return };
             data = rest;
-            // A zero length is a DTX frame: 20 ms of silence.
-            let room = if frame.is_empty() { DECODE_FRAME } else { DECODE_MAX_FRAME };
-            let Some(out) = grow(&mut self.pcm, room) else { return };
-            let n = if frame.is_empty() { DECODE_FRAME } else { self.opus.decode(Some(frame), out).unwrap_or(0) };
-            self.pcm.truncate(self.pcm.len() - room + n);
+            if frame.is_empty() {
+                // A DTX frame.
+                self.silence(DECODE_FRAME);
+            } else if !self.room(opus::PACKET_MAX) {
+                return;
+            } else {
+                // (A broken one gives nothing.)
+                let _ = self.opus.decode(frame, &mut self.pcm);
+            }
         }
     }
 
@@ -120,21 +128,18 @@ impl Talker {
         while let Some((len, rest)) = data.split_first_chunk::<2>() {
             let len = u16::from_le_bytes(*len);
             if len == END {
-                self.silk.reset();
+                self.silk = silk::Decoder::default();
                 return;
-            }
-            if len == 0 {
-                data = rest;
-                if grow(&mut self.pcm, DECODE_FRAME).is_none() {
-                    return;
-                }
-                continue;
             }
             let Some((payload, rest)) = rest.split_at_checked(usize::from(len)) else { return };
             data = rest;
-            let Some(out) = grow(&mut self.pcm, DECODE_MAX_FRAME) else { return };
-            let n = self.silk.decode(payload, out);
-            self.pcm.truncate(self.pcm.len() - DECODE_MAX_FRAME + n);
+            if payload.is_empty() {
+                self.silence(DECODE_FRAME);
+            } else if !self.room(silk::PAYLOAD_MAX) {
+                return;
+            } else {
+                self.silk.decode(payload, &mut self.pcm);
+            }
         }
     }
 
@@ -146,9 +151,7 @@ impl Talker {
             match *p {
                 Payload::SampleRate(rate) => self.rate = rate,
                 Payload::Silence(n) => {
-                    let n = usize::from(n) * DECODE_RATE as usize / usize::from(self.rate.max(1));
-                    let room = MAX_DECODED - self.pcm.len();
-                    let _ = grow(&mut self.pcm, n.min(room));
+                    self.silence(usize::from(n) * DECODE_RATE as usize / usize::from(self.rate.max(1)));
                 }
                 Payload::OpusPlc(data) => self.opus_plc(data),
                 Payload::Silk(data) => self.silk(data),
@@ -166,9 +169,53 @@ impl Talker {
     }
 }
 
+/// Everyone heard, by the entity they talk as.
+#[derive(Default)]
+struct Talkers(HashMap<i32, Talker>);
+
+impl Talkers {
+    fn decompress(&mut self, sender: i32, data: &[u8], out: &mut [u8]) -> Option<usize> {
+        let payloads = packet::parse(data)?;
+        Some(self.0.entry(sender).or_insert_with(Talker::new).decode(&payloads, out))
+    }
+}
+
+/// Another microphone (Steam's), and what other players say decoded here (requested change,
+/// "Security": Steam's library is not given what servers pass on).
+pub struct HeardHere<M> {
+    microphone: M,
+    talkers: Talkers,
+}
+
+impl<M: Microphone> HeardHere<M> {
+    pub fn new(microphone: M) -> Self {
+        Self { microphone, talkers: Talkers::default() }
+    }
+}
+
+impl<M: Microphone> Microphone for HeardHere<M> {
+    fn start_recording(&mut self) {
+        self.microphone.start_recording();
+    }
+
+    fn stop_recording(&mut self) {
+        self.microphone.stop_recording();
+    }
+
+    fn get_voice(&mut self, out: &mut [u8], uncompressed: Option<&mut [u8]>) -> (usize, usize) {
+        self.microphone.get_voice(out, uncompressed)
+    }
+}
+
+impl<M: Microphone> VoiceCodec for HeardHere<M> {
+    fn decompress(&mut self, sender: i32, data: &[u8], out: &mut [u8]) -> Option<usize> {
+        self.talkers.decompress(sender, data, out)
+    }
+}
+
 /// The voice codec without Steam.
 pub struct SteamFormatVoice {
-    encoder: OpusEncoder,
+    encoder: opus::Encoder,
     /// `OPUS_PLC` sequence number of the next frame.
     seq: u16,
     /// The microphone while recording, and its samples: as taken, at 24 kHz not yet encoded,
@@ -178,23 +225,25 @@ pub struct SteamFormatVoice {
     pending: Vec<i16>,
     to_encode: Resampler,
     to_record: Resampler,
-    talkers: HashMap<i32, Talker>,
+    talkers: Talkers,
 }
 
-impl SteamFormatVoice {
-    pub fn new() -> Result<Self, String> {
-        Ok(Self {
-            encoder: OpusEncoder::new(i32::from(ENCODE_RATE), BITRATE).map_err(|e| format!("opus_encoder_create: {e}"))?,
+impl Default for SteamFormatVoice {
+    fn default() -> Self {
+        Self {
+            encoder: opus::Encoder::default(),
             seq: 0,
             capture: None,
             raw: Vec::new(),
             pending: Vec::new(),
             to_encode: Resampler::new(u32::from(ENCODE_RATE), u32::from(ENCODE_RATE)),
             to_record: Resampler::new(u32::from(ENCODE_RATE), VOICE_RATE),
-            talkers: HashMap::new(),
-        })
+            talkers: Talkers::default(),
+        }
     }
+}
 
+impl SteamFormatVoice {
     /// 24 kHz samples queued for encoding (what the microphone delivers, resampled).
     fn queue(&mut self, samples: impl IntoIterator<Item = f32>, uncompressed: Option<&mut [u8]>) -> usize {
         let start = self.pending.len();
@@ -224,22 +273,19 @@ impl SteamFormatVoice {
         }
         let payload = &mut out[packet::PAYLOAD_AT..cap - 4];
         let (mut len, mut used) = (0, 0);
-        while self.pending.len() - used >= FRAME && payload.len() - len >= FRAME_ROOM {
-            let frame = &self.pending[used..used + FRAME];
+        while let Some(frame) = self.pending[used..].first_chunk::<FRAME>()
+            && let Some(room) = payload.get_mut(len..len + FRAME_ROOM)
+        {
             used += FRAME;
             if frame.iter().all(|&s| s == 0) {
                 continue;
             }
-            let (head, body) = payload[len..].split_at_mut(4);
-            match self.encoder.encode(frame, body) {
-                Ok(n) => {
-                    head[..2].copy_from_slice(&(n as u16).to_le_bytes());
-                    head[2..].copy_from_slice(&self.seq.to_le_bytes());
-                    self.seq = self.seq.wrapping_add(1);
-                    len += 4 + n;
-                }
-                Err(e) => log::warn!("opus_encode: {e}"),
-            }
+            let (head, body) = room.split_at_mut(4);
+            head[..2].copy_from_slice(&(FRAME_BYTES as u16).to_le_bytes());
+            head[2..].copy_from_slice(&self.seq.to_le_bytes());
+            self.encoder.encode(frame, body);
+            self.seq = self.seq.wrapping_add(1);
+            len += FRAME_ROOM;
         }
         self.pending.drain(..used);
         if len == 0 {
@@ -250,20 +296,20 @@ impl SteamFormatVoice {
 
     /// The encoder restarted at sequence 0 (which resets the receivers' decoders), nothing queued.
     fn restart(&mut self) {
-        self.encoder.reset();
+        self.encoder = opus::Encoder::default();
         self.seq = 0;
         self.pending.clear();
         self.raw.clear();
     }
 
     /// 24 kHz samples queued for encoding as the microphone's are (a plugin's speech, with no
-    /// microphone open): [`VoiceCodec::get_voice`] sends them, a second of them at most waiting.
+    /// microphone open): [`Microphone::get_voice`] sends them, a second of them at most waiting.
     pub fn speak(&mut self, pcm: &[i16]) {
         self.pending.extend_from_slice(pcm);
     }
 }
 
-impl VoiceCodec for SteamFormatVoice {
+impl Microphone for SteamFormatVoice {
     /// The encoder restarted and the microphone opened.
     fn start_recording(&mut self) {
         self.restart();
@@ -292,27 +338,17 @@ impl VoiceCodec for SteamFormatVoice {
         self.raw = raw;
         (self.encode(out), recorded)
     }
+}
 
+impl VoiceCodec for SteamFormatVoice {
     fn decompress(&mut self, sender: i32, data: &[u8], out: &mut [u8]) -> Option<usize> {
-        let payloads = packet::parse(data)?;
-        let talker = match self.talkers.entry(sender) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => match Talker::new() {
-                Ok(t) => e.insert(t),
-                Err(err) => {
-                    log::warn!("voice decoder: {err}");
-                    return None;
-                }
-            },
-        };
-        Some(talker.decode(&payloads, out))
+        self.talkers.decompress(sender, data, out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffi::SilkEncoder;
     use crate::packet::tests::revoice_packet;
 
     /// `seconds` of a 300 Hz tone at `rate`.
@@ -331,8 +367,8 @@ mod tests {
 
     #[test]
     fn spoken_frames_round_trip_through_steam_packets_at_11025_hz() {
-        let mut tx = SteamFormatVoice::new().unwrap();
-        let mut rx = SteamFormatVoice::new().unwrap();
+        let mut tx = SteamFormatVoice::default();
+        let mut rx = SteamFormatVoice::default();
         let (mut decoded, mut packets) = (Vec::new(), 0);
         // 1 s of tone fed in 10 ms client frames: a one-frame packet every other call.
         for chunk in tone(24000, 1.0).chunks(240) {
@@ -357,7 +393,7 @@ mod tests {
 
     #[test]
     fn a_backlog_is_sent_in_packets_revoice_accepts() {
-        let mut tx = SteamFormatVoice::new().unwrap();
+        let mut tx = SteamFormatVoice::default();
         tx.queue(tone(24000, 0.5), None);
         let mut sizes = Vec::new();
         loop {
@@ -373,8 +409,8 @@ mod tests {
 
     #[test]
     fn lost_frames_are_concealed_and_a_restart_resets() {
-        let mut tx = SteamFormatVoice::new().unwrap();
-        let mut rx = SteamFormatVoice::new().unwrap();
+        let mut tx = SteamFormatVoice::default();
+        let mut rx = SteamFormatVoice::default();
         let mut packets = Vec::new();
         for chunk in tone(24000, 0.2).chunks(FRAME) {
             tx.queue(chunk.iter().copied(), None);
@@ -398,22 +434,14 @@ mod tests {
 
     #[test]
     fn revoice_silk_from_speex_clients_decodes() {
-        // VoiceEncoder_Silk at 8 kHz: [len][payload] per 20 ms frame, then the 0xFFFF end.
-        let mut enc = SilkEncoder::new(8000);
-        let mut payload = Vec::new();
-        let pcm: Vec<i16> = tone(8000, 0.4).into_iter().map(to_i16).collect();
-        for frame in pcm.chunks(160) {
-            let bytes = enc.encode(frame);
-            payload.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-            payload.extend_from_slice(&bytes);
-        }
-        payload.extend_from_slice(&END.to_le_bytes());
-        let pkt = revoice_packet(16000, packet::SILK, &payload);
-        let mut rx = SteamFormatVoice::new().unwrap();
+        // 0.4 s of the tone at 8 kHz as `VoiceEncoder_Silk` packs it (Skype's encoder at
+        // 25 kbit/s): [len][payload] for every 20 ms, then the 0xFFFF end.
+        let pkt = revoice_packet(16000, packet::SILK, include_bytes!("../tests/data/revoice.bin"));
+        let mut rx = SteamFormatVoice::default();
         let mut out = [0u8; 16384];
         let w = rx.decompress(2, &pkt, &mut out).unwrap();
         let decoded = samples(&out[..w]);
-        // 0.4 s at 11025 Hz.
+        // At 11025 Hz.
         assert!((4405..=4415).contains(&decoded.len()), "{}", decoded.len());
         let level = rms(&decoded[1000..]);
         assert!((3000.0..8000.0).contains(&level), "{level}");

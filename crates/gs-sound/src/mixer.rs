@@ -1236,6 +1236,7 @@ fn mix_plain(dst: &mut [[i32; 2]], sc: &SfxCache, pos: i32, lv: i32, rv: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::Microphone;
     use gs_fs::{PathId, SearchPath};
 
     /// A sound system over a temporary game directory holding `sound/t.wav`.
@@ -1276,12 +1277,15 @@ mod tests {
     /// Decodes "compressed" bytes as raw 16-bit PCM.
     struct RawCodec;
 
-    impl VoiceCodec for RawCodec {
+    impl Microphone for RawCodec {
         fn start_recording(&mut self) {}
         fn stop_recording(&mut self) {}
         fn get_voice(&mut self, _: &mut [u8], _: Option<&mut [u8]>) -> (usize, usize) {
             (0, 0)
         }
+    }
+
+    impl VoiceCodec for RawCodec {
         fn decompress(&mut self, _: i32, data: &[u8], out: &mut [u8]) -> Option<usize> {
             out[..data.len()].copy_from_slice(data);
             Some(data.len())
@@ -1326,7 +1330,7 @@ mod tests {
         recording: bool,
     }
 
-    impl VoiceCodec for MicCodec {
+    impl Microphone for MicCodec {
         fn start_recording(&mut self) {
             self.recording = true;
         }
@@ -1338,6 +1342,9 @@ mod tests {
             out[..n].copy_from_slice(&self.chunk[..n]);
             (n, 0)
         }
+    }
+
+    impl VoiceCodec for MicCodec {
         fn decompress(&mut self, _: i32, data: &[u8], out: &mut [u8]) -> Option<usize> {
             out[..data.len()].copy_from_slice(data);
             Some(data.len())

@@ -241,16 +241,12 @@ impl DemoPlayerDialog {
         ui.send(d, &Msg::new("Activate"), None, s);
     }
 
-    /// `OnDemoSelected(demoname)`: `viewdemo` the name up to the first `;`/`\n` (269 bytes).
+    /// `OnDemoSelected(demoname)`: `viewdemo` the name (the original's, unquoted, ends at the
+    /// first `;`).
     fn on_demo_selected(&mut self, name: &str) {
         let Some(p) = self.dp.clone() else { return };
-        let mut buf: String = name.chars().take(269).collect();
-        if let Some(i) = buf.find([';', '\n']) {
-            buf.truncate(i);
-        }
-        let cmd: String = format!("viewdemo {buf}\n").chars().take(269).collect();
         p.borrow_mut().stop();
-        self.host.borrow_mut().client_cmd(cmd.trim_end_matches('\n'));
+        self.host.borrow_mut().client_cmd(&format!("viewdemo {}", gs_common::token::quoted(name)));
     }
 
     /// `UpdateUI` (§3.5).

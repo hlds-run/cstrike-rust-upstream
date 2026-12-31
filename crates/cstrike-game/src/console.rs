@@ -313,6 +313,10 @@ pub enum UiOp {
     LoadingFinished,
     /// A plugin's game menu ran a game menu command.
     MenuCommand(String),
+    /// The plugins' window opened or closed.
+    Plugins,
+    /// `plugins <what> <plugin>`: `on`, `off`, `reload`; `list`.
+    Plugin { what: String, name: String },
 }
 
 /// The console's view of the running client.
@@ -341,8 +345,12 @@ pub struct Host<'a> {
     pub movie: &'a mut Option<Movie>,
     /// GameUI work for the frame (`toggleconsole`, `hideconsole`, `clear`, `condump`, `escape`).
     pub ui_ops: &'a mut Vec<UiOp>,
-    /// The plugins: a command goes to them before the engine handles it.
+    /// The plugins: a command goes to them before the engine handles it; and what their hooks'
+    /// [`cs_plugin::Host`] and [`cs_plugin::Game`] have besides the rest here.
     pub plugins: &'a mut cs_plugin::Plugins,
+    pub output: &'a crate::output::Output,
+    pub commands: &'a std::cell::RefCell<Vec<String>>,
+    pub now: &'a cs_plugin::Now,
 }
 
 impl ConsoleHost for Host<'_> {
@@ -374,9 +382,30 @@ impl ConsoleHost for Host<'_> {
         &mut self.client.config.userinfo
     }
 
-    /// Not in the original: a plugin may take what would go to the server.
-    fn takes_forward(&mut self, args: &Args) -> bool {
-        self.plugins.command(args)
+    /// Not in the original: a plugin may take what would go to the server, and change what the
+    /// player says.
+    fn takes_forward(&mut self, console: &Console, args: &Args) -> bool {
+        if self.plugins.command(args) {
+            return true;
+        }
+        let name = args.arg(0);
+        let team_only = name.eq_ignore_ascii_case("say_team");
+        if !team_only && !name.eq_ignore_ascii_case("say") {
+            return false;
+        }
+        let words: Vec<&str> = (1..args.argc()).map(|k| args.arg(k)).collect();
+        let was = cs_plugin::Say { text: words.join(" "), team_only };
+        let mut say = was.clone();
+        let host = self.output.plugin_host(self.fs, console, &self.screen.localize, self.commands);
+        if !self.plugins.say(&host, self.now, &mut say) {
+            return true;
+        }
+        if say == was {
+            return false;
+        }
+        let name = if say.team_only { "say_team" } else { "say" };
+        self.client.forward_string_cmd(&format!("{name} {}", gs_common::token::quoted(&say.text)));
+        true
     }
 
     fn command(&mut self, console: &mut Console, args: &Args) {
@@ -463,6 +492,8 @@ impl ConsoleHost for Host<'_> {
             "hideconsole" => self.ui_ops.push(UiOp::HideConsole),
             "clear" => self.ui_ops.push(UiOp::Clear),
             "condump" => self.ui_ops.push(UiOp::Condump),
+            "plugins" if args.argc() < 2 => self.ui_ops.push(UiOp::Plugins),
+            "plugins" => self.ui_ops.push(UiOp::Plugin { what: args.arg(1).to_ascii_lowercase(), name: args.arg(2).to_owned() }),
             "escape" => self.ui_ops.push(UiOp::Escape),
             // Steam Input action sets and Steam friends rich presence: this client opens neither
             // interface, which is the case where hw.dll's handlers do nothing.
@@ -578,6 +609,8 @@ impl Host<'_> {
         use crate::demoplayer::Exec;
         let Some(p) = self.client.demo_player.clone() else { return };
         let line = crate::demoplayer::forwarded_line(args.arg(0), args.args.as_deref(), args.argc());
+        // A server's line stays a server's.
+        let privileged = console.is_privileged();
         for exec in crate::demoplayer::execute_string(&line, &gs_hltv::player::DemoPlayer::COMMANDS) {
             match exec {
                 Exec::Module { id, line } => {
@@ -585,7 +618,7 @@ impl Host<'_> {
                     let sys = p.borrow().sys.clone();
                     crate::demoplayer::drain_log(&sys, console.cvars.value("developer") != 0.0);
                 }
-                Exec::Engine(s) => console.execute_string(self, &s, true),
+                Exec::Engine(s) => console.execute_string(self, &s, privileged),
                 Exec::TooLong => self.print("WARNING! System::ExecuteString: Command token too long.\n"),
             }
         }

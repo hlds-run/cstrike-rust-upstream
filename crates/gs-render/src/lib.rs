@@ -3,10 +3,13 @@
 //! The renderer draws into any `Rgba8Unorm`/`Bgra8Unorm` color target. It does no color-space
 //! conversion: like the original GL renderer, all math happens on gamma-encoded values.
 
+pub mod animation;
 mod backdrop;
 pub mod camera;
 pub mod capture;
 pub mod decal;
+mod encode;
+mod flush;
 pub mod gamma;
 pub mod gpu;
 mod hdr;
@@ -24,7 +27,7 @@ mod test_bsp;
 pub use camera::{Fog, View};
 pub use gpu::Gpu;
 pub use lightmap::DynamicLight;
-pub use renderer::{BrushInstance, EffectBatch, EffectBlend, HdrResolve, LIGHT_LEVELS, LayerDraw, RenderMode, Renderer, Scene, Stage, TextureMode, WorldSurfaces};
+pub use renderer::{BrushInstance, EffectBatch, EffectBlend, HdrResolve, LIGHT_LEVELS, LayerDraw, RenderMode, Renderer, Scene, Stage, TextureMode, WorldSurfaces, scaled};
 pub use sprite::{SpriteDraw, SpriteHandle};
 pub use studio::{StudioDraw, StudioHandle, StudioLight};
 

@@ -7,7 +7,8 @@ one of two things:
 - make the client behave more like the original;
 - add one of the deliberate differences listed in the README.
 
-Any other behaviour change is a bug, including improvements the original does not have.
+Any other behaviour change is a bug, including improvements the original does not have. Those belong
+in a plugin (README, "Plugins"); a hook it lacks in `cs-plugin` is a welcome change.
 
 A pull request that changes behaviour needs evidence of what the original does. Any one of these
 will do:
@@ -31,8 +32,8 @@ scripted, windowless runs: `--hidden`, `--cmd`, `--shot`, `--quit-after`.
 
 ## Code
 
-- **`unsafe`:** only in the three FFI modules (`cstrike-game/src/ffi.rs`, `gs-steam/src/ffi.rs`,
-  `gs-voicecodec/src/ffi.rs`), and every block needs a `// SAFETY:` comment.
+- **`unsafe`:** only in the two FFI modules (`cstrike-game/src/ffi.rs`, `gs-steam/src/ffi.rs`), and
+  every block needs a `// SAFETY:` comment.
 - **No `unwrap`, `expect` or `panic!` outside tests.** Servers, demos and maps are untrusted
   input: return an error, or fall back the way the original does.
 - **Statics:** no `Box::leak`; prefer `std::sync::LazyLock`.

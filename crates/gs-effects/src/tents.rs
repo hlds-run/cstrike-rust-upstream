@@ -139,6 +139,9 @@ pub struct Tent {
     pub fuser2: f32,
     /// `baseline.fuser1` (expanding smoke's target scale).
     pub base_fuser1: f32,
+    /// The place of the fire field it came with (`R_FireField`), for a host that draws the
+    /// field its own way.
+    pub field: Option<Vec3>,
     /// Added for drawing this frame.
     visible: bool,
     /// Unlinked; compacted at the end of the update.
@@ -189,6 +192,7 @@ impl Tent {
             fuser1: 0.0,
             fuser2: 0.0,
             base_fuser1: 0.0,
+            field: None,
             visible: false,
             dead: false,
         }
@@ -229,6 +233,13 @@ impl Effects {
     /// Active temp entities.
     pub fn tents(&self) -> impl Iterator<Item = &Tent> {
         self.tents.iter()
+    }
+
+    /// The fire fields' tents whose field is one of `gone` ([`Tent::field`]) go at once.
+    pub fn remove_fields(&mut self, gone: impl Fn(Vec3) -> bool) {
+        for t in &mut self.tents {
+            t.dead |= t.field.is_some_and(&gone);
+        }
     }
 
     /// Temp entities added for drawing this frame (`CL_TEntAddVisibleEntity` / `AddTEntity`).
@@ -617,6 +628,7 @@ impl Effects {
             let vz = if float_up { self.rng.float(10.0, 30.0) } else { 0.0 };
             let die = self.die_at(l);
             let t = &mut self.tents[k];
+            t.field = Some(pos);
             if field_flags & 8 != 0 {
                 t.rendermode = render::TRANS_ALPHA;
                 t.renderamt = 128;
@@ -1097,14 +1109,20 @@ impl Effects {
             if explode_flags & 8 == 0 {
                 self.flicker_particles(pos);
             }
-            if explode_flags & 2 == 0 {
-                self.add_dlight(pos, 200.0, [250, 250, 150], 0.01, 800.0);
-                self.add_dlight(pos, 150.0, [255, 190, 40], 1.0, 200.0);
-            }
+            self.explosion_lights(pos, explode_flags);
         }
         if explode_flags & 4 == 0 {
             let n = self.rng.long(0, 2) + 3;
             self.sound(format!("weapons/explode{n}.wav"), pos, 1.0, 0.3, 100);
+        }
+    }
+
+    /// `efx_R_Explosion`'s two dynamic lights at `pos` (none with `TE_EXPLFLAG_NODLIGHTS`, 2):
+    /// apart from it for an explosion shown another way.
+    pub fn explosion_lights(&mut self, pos: Vec3, explode_flags: i32) {
+        if explode_flags & 2 == 0 {
+            self.add_dlight(pos, 200.0, [250, 250, 150], 0.01, 800.0);
+            self.add_dlight(pos, 150.0, [255, 190, 40], 1.0, 200.0);
         }
     }
 

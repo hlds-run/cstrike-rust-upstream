@@ -15,7 +15,7 @@ use gs_protocol::state::{ParseTrace, SVC_NAMES, UPDATE_MASK};
 use gs_protocol::structs::{EntityState, EventArgs};
 
 use super::{
-    Client, ClientEvent, CvarReply, State, UiEvent, check_prediction_error, string_to_adr_no_port,
+    Client, ClientEvent, CvarReply, State, UiEvent, check_prediction_error, numeric_adr,
 };
 use crate::demo::Output;
 use crate::entities::PacketContext;
@@ -411,7 +411,8 @@ impl Client {
                 self.shake.message(&data, self.clock.time)
             }
             M::UserMessage { name, data, .. } if name.eq_ignore_ascii_case("ScreenFade") => {
-                self.level.fade.message(&data, self.clock.time)
+                self.level.fade.message(&data, self.clock.time);
+                self.events.push_back(ClientEvent::ScreenFade(data));
             }
             // Parse_svc_stufftext: the whole string, validated and queued as one piece.
             M::StuffText(text) => self.events.push_back(ClientEvent::StuffText(text)),
@@ -588,7 +589,7 @@ impl Client {
                 // HLTV_LISTEN: the game stream's group, joined on the netchan's socket.
                 Hltv::Listen(addr) => {
                     self.signon = 2;
-                    if let Some(adr) = string_to_adr_no_port(&addr) {
+                    if let Some(adr) = numeric_adr(&addr) {
                         self.mcast_hltv_adr = adr;
                     }
                     let group = self.mcast_hltv_adr;

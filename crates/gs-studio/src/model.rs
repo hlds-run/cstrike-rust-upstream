@@ -1,6 +1,7 @@
 //! `studiohdr_t` v10 parsing (docs/re/render.md §B.2–B.3). Everything is copied out of the file
 //! with bounds checks; animation streams stay as raw bytes and are decoded on demand.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::StudioError;
@@ -20,12 +21,32 @@ pub mod texture_flags {
 
 pub const STUDIO_LOOPING: i32 = 1;
 
-struct Buf<'a>(&'a [u8]);
+/// How many times over a file may be read: `studiomdl` writes each part for one other to point
+/// at, but in a hostile file any number may point at the same, and five kilobytes would come to
+/// gigabytes.
+const MAX_SHARING: usize = 2;
+/// The most frames of a sequence: twice `studiomdl`'s. (A frame is found by a walk from the
+/// first, for every bone.)
+const MAX_FRAMES: i32 = 4096;
+/// The most skin families: what an entity's `skin` can pick.
+const MAX_FAMILIES: usize = 1 << 15;
+
+struct Buf<'a> {
+    data: &'a [u8],
+    /// Bytes that may still be read, each time over.
+    left: Cell<usize>,
+}
 
 impl<'a> Buf<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, left: Cell::new(MAX_SHARING * data.len()) }
+    }
+
     fn slice(&self, off: i32, len: usize) -> Result<&'a [u8], StudioError> {
         let start = usize::try_from(off).map_err(|_| StudioError::Truncated(off as i64))?;
-        self.0.get(start..start + len).ok_or(StudioError::Truncated(start as i64))
+        let out = self.data.get(start..start + len).ok_or(StudioError::Truncated(start as i64))?;
+        self.left.set(self.left.get().checked_sub(len).ok_or_else(|| StudioError::BadHeader("parts within each other".into()))?);
+        Ok(out)
     }
 
     fn i32(&self, off: i32) -> Result<i32, StudioError> {
@@ -175,6 +196,8 @@ pub struct StudioModel {
     pub bbmax: [f32; 3],
     pub flags: i32,
     pub bones: Vec<Bone>,
+    /// What tells its skeleton from another model's ([`skeleton_id`]).
+    pub skeleton: u64,
     pub controllers: Vec<BoneController>,
     pub hitboxes: Vec<HitBox>,
     pub sequences: Vec<SeqDesc>,
@@ -191,6 +214,20 @@ pub struct StudioModel {
     pub group_data: Vec<Option<Arc<[u8]>>>,
 }
 
+/// What tells a skeleton of `bones` from another: their names and parents in their order, and how
+/// they rest (FNV-1a). A model's own name does not tell: servers' models keep the name of what
+/// they were made from (`gign\gign.mdl` on a dozen of them), and two of one name can order their
+/// bones differently, or rest the same bones another way.
+fn skeleton_id(bones: &[Bone]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut eat = |byte: u8| h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    for b in bones {
+        let rest = b.value.iter().flat_map(|v| v.to_le_bytes());
+        b.name.bytes().chain([0]).chain(b.parent.to_le_bytes()).chain(rest).for_each(&mut eat);
+    }
+    h
+}
+
 impl StudioModel {
     /// Header `textureindex == 0`: textures live in `<name>T.mdl`.
     pub fn needs_texture_model(&self) -> bool {
@@ -198,7 +235,7 @@ impl StudioModel {
     }
 
     pub fn parse(data: Arc<[u8]>) -> Result<Self, StudioError> {
-        let b = Buf(&data);
+        let b = Buf::new(&data);
         if b.slice(0, 4)? != IDST {
             return Err(StudioError::BadHeader("not an IDST model".into()));
         }
@@ -266,7 +303,7 @@ impl StudioModel {
                     flags: b.i32(o + 36)?,
                     activity: b.i32(o + 40)?,
                     events,
-                    numframes: b.i32(o + 56)?,
+                    numframes: b.i32(o + 56)?.min(MAX_FRAMES),
                     motiontype: b.i32(o + 68)?,
                     motionbone: b.i32(o + 72)?,
                     linearmovement: b.vec3(o + 76)?,
@@ -318,6 +355,7 @@ impl StudioModel {
             bbmin: b.vec3(112)?,
             bbmax: b.vec3(124)?,
             flags: b.i32(136)?,
+            skeleton: skeleton_id(&bones),
             bones,
             controllers,
             hitboxes,
@@ -334,7 +372,7 @@ impl StudioModel {
 
     /// Textures and skin families from a `<name>T.mdl` file.
     pub fn parse_texture_model(data: &[u8]) -> Result<(Vec<StudioTexture>, Vec<Vec<i16>>), StudioError> {
-        let b = Buf(data);
+        let b = Buf::new(data);
         if b.slice(0, 4)? != IDST {
             return Err(StudioError::BadHeader("texture model is not IDST".into()));
         }
@@ -364,12 +402,11 @@ fn parse_textures(b: &Buf) -> Result<(Vec<StudioTexture>, Vec<Vec<i16>>), Studio
         for i in 0..n as i32 {
             let o = at + 80 * i;
             let (w, h, index) = (b.i32(o + 68)?, b.i32(o + 72)?, b.i32(o + 76)?);
-            let (Ok(width), Ok(height)) = (u32::try_from(w), u32::try_from(h)) else {
-                return Err(StudioError::BadHeader(format!("texture size {w}x{h}")));
-            };
-            let len = (width * height) as usize;
-            let pixels = b.slice(index, len)?.to_vec();
-            let pal = b.slice(index + len as i32, 768)?;
+            let bad = || StudioError::BadHeader(format!("texture size {w}x{h}"));
+            let (Ok(width), Ok(height)) = (u32::try_from(w), u32::try_from(h)) else { return Err(bad()) };
+            let len = w.checked_mul(h).ok_or_else(bad)?;
+            let pixels = b.slice(index, len as usize)?.to_vec();
+            let pal = b.slice(index.checked_add(len).ok_or_else(bad)?, 768)?;
             textures.push(StudioTexture {
                 name: b.name(o, 64)?,
                 flags: b.i32(o + 64)?,
@@ -380,7 +417,7 @@ fn parse_textures(b: &Buf) -> Result<(Vec<StudioTexture>, Vec<Vec<i16>>), Studio
             });
         }
     }
-    let (nref, nfam, si) = (b.count(192)?, b.count(196)?, b.i32(200)?);
+    let (nref, nfam, si) = (b.count(192)?, b.count(196)?.min(MAX_FAMILIES), b.i32(200)?);
     let skins = (0..nfam as i32)
         .map(|f| (0..nref as i32).map(|r| b.i16(si + 2 * (f * nref as i32 + r))).collect::<Result<Vec<_>, _>>())
         .collect::<Result<_, _>>()?;

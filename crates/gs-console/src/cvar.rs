@@ -53,6 +53,16 @@ pub enum SetResult {
 #[derive(Debug, Clone, Default)]
 pub struct Cvars {
     list: Vec<Cvar>,
+    /// Those that are plugins' (not in the original).
+    owned: Vec<Owned>,
+}
+
+/// A plugin's cvar: whose ([`crate::Console::owned_by`]), and what it is without a setting.
+#[derive(Debug, Clone)]
+struct Owned {
+    name: String,
+    owner: u32,
+    default: String,
 }
 
 fn stricmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -76,6 +86,32 @@ impl Cvars {
         let at = self.list.partition_point(|c| stricmp(&c.name, name).is_lt());
         self.list.insert(at, Cvar { name: name.to_owned(), string: default.to_owned(), flags, value: q_atof(default) });
         true
+    }
+
+    /// [`Cvars::register`], for plugin `owner`.
+    pub(crate) fn register_for(&mut self, name: &str, default: &str, flags: u32, owner: Option<u32>) -> bool {
+        let new = self.register(name, default, flags);
+        if let Some(owner) = owner.filter(|_| new) {
+            self.owned.push(Owned { name: name.to_owned(), owner, default: default.to_owned() });
+        }
+        new
+    }
+
+    /// Plugin `owner`'s cvars taken out.
+    pub(crate) fn remove_owned(&mut self, owner: u32) {
+        for gone in self.owned.extract_if(.., |o| o.owner == owner) {
+            self.list.retain(|v| !v.name.eq_ignore_ascii_case(&gone.name));
+        }
+    }
+
+    /// Plugin `owner`'s cvars that are not at their defaults, with their values.
+    pub(crate) fn set_of(&self, owner: u32) -> impl Iterator<Item = &Cvar> {
+        self.owned.iter().filter(move |o| o.owner == owner).filter_map(|o| self.find(&o.name).filter(|v| v.string != o.default))
+    }
+
+    /// Whose the cvar is: a plugin's, none for the game's own.
+    pub(crate) fn owner(&self, name: &str) -> Option<u32> {
+        self.owned.iter().find(|o| o.name.eq_ignore_ascii_case(name)).map(|o| o.owner)
     }
 
     /// `Cvar_FindVar`: case-insensitive.

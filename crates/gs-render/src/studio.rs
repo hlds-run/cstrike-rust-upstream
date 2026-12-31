@@ -21,6 +21,9 @@ const MAX_STUDIO_VERTS: usize = 2048;
 const LAMBERT: f32 = 1.495_324_1;
 /// `direct` cvar default.
 const DIRECT: f32 = 0.9;
+/// The least of its colour a tinted model ([`StudioDraw::tint`]) is lit with: its shading stays
+/// readable and it stays bright in the dark.
+pub const TINT_FLOOR: f32 = 0.4;
 
 pub const EF_INVLIGHT: i32 = 0x10;
 pub const MODEL_NOSHADELIGHT: i32 = 0x100;
@@ -41,6 +44,18 @@ pub struct StudioLight {
 impl StudioLight {
     /// `r_fullbright 1`.
     pub const FULLBRIGHT: Self = Self { ambient: 192, shade: 0, color: [1.0; 3], dir: [0.0, 0.0, -1.0] };
+
+    /// The level (0..255) of a face whose normal is at `lightcos` to the light's way (−1: facing
+    /// the light), before the gamma (`R_StudioLighting`).
+    pub fn level(&self, lightcos: f32) -> f32 {
+        let shade = self.shade as f32;
+        let mut illum = self.ambient as f32 + shade;
+        let r = (lightcos.min(1.0) + LAMBERT - 1.0) / LAMBERT;
+        if r > 0.0 {
+            illum -= shade * r;
+        }
+        illum.max(0.0)
+    }
 }
 
 /// A `dlight_t`/elight: world position, radius and colour.
@@ -224,6 +239,17 @@ pub struct StudioDraw {
     pub mirrored: bool,
     /// `kRenderFxGlowShell`: a second, additive chrome pass.
     pub shell: Option<GlowShell>,
+    /// Not in the original: drawn in one colour (a plugin's), its textures white.
+    pub tint: Option<Tint>,
+}
+
+/// A model drawn in one colour ([`StudioDraw::tint`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tint {
+    pub color: [f32; 3],
+    /// Shaded by the model's light, never under [`TINT_FLOOR`] of the colour; else the colour
+    /// flat.
+    pub lit: bool,
 }
 
 /// The glow shell pass (docs/re/render.md §B.11.4).
@@ -332,6 +358,8 @@ pub struct MeshDraw {
     pub key: PipelineKey,
     /// A sprite texture bound instead of the model's own (glow shell chrome).
     pub sprite: Option<SpriteHandle>,
+    /// White bound instead of any texture ([`StudioDraw::tint`]).
+    pub plain: bool,
 }
 
 /// A frame's CPU-built model and sprite geometry: shared vertices (strip and fan vertices
@@ -548,8 +576,9 @@ pub(crate) fn build_draw(
             let tex_index = skinref.get(usize::try_from(mesh.skinref).unwrap_or(usize::MAX)).copied().unwrap_or(0);
             let Some(&(tw, th, _)) = src.textures.get(usize::try_from(tex_index).unwrap_or(usize::MAX)) else { continue };
             let (s_scale, t_scale) = (1.0 / tw.max(1) as f32, 1.0 / th.max(1) as f32);
-            let additive = flags & texture_flags::ADDITIVE != 0 && draw.rendermode == RenderMode::Normal;
-            let key = mesh_key(draw.rendermode, flags, draw.mirrored);
+            let additive = flags & texture_flags::ADDITIVE != 0 && draw.rendermode == RenderMode::Normal && draw.tint.is_none();
+            // A tinted model's meshes are all plain: no additive, masked or chrome state.
+            let key = mesh_key(draw.rendermode, if draw.tint.is_some() { 0 } else { flags }, draw.mirrored);
             let first = geo.index_count();
             let vertex = |vi: usize, ni: usize, s: i16, t: i16| -> StudioVertex {
                 let uv = if flags & texture_flags::CHROME != 0 {
@@ -568,6 +597,14 @@ pub(crate) fn build_draw(
                     }
                     let bone = usize::from(sub.vert_bones[vi]).min(bones.len() - 1);
                     light_lambert(gamma, &draw.local_lights, &light_bone_pos[bone * lights..(bone + 1) * lights], sub.verts[vi], normal, lit)
+                };
+                let rgb = match draw.tint {
+                    Some(Tint { color, lit: true }) => {
+                        let level = TINT_FLOOR + (1.0 - TINT_FLOOR) * ((rgb[0] + rgb[1] + rgb[2]) / 3.0).clamp(0.0, 1.0);
+                        color.map(|c| c * level)
+                    }
+                    Some(Tint { color, lit: false }) => color,
+                    None => rgb,
                 };
                 StudioVertex { pos: xform[vi], uv, color: [rgb[0], rgb[1], rgb[2], draw.blend] }
             };
@@ -593,7 +630,7 @@ pub(crate) fn build_draw(
                 geo.indices.extend(mesh_topo.triangles.iter().map(|&k| base + k));
             }
             if geo.index_count() > first {
-                meshes.push(MeshDraw { indices: first..geo.index_count(), texture: tex_index as u32, key, sprite: None });
+                meshes.push(MeshDraw { indices: first..geo.index_count(), texture: tex_index as u32, key, sprite: None, plain: draw.tint.is_some() });
             }
             if additive {
                 // Original bug: ShadeModel(GL_FLAT) after an additive mesh sticks for the rest of the model.
@@ -691,7 +728,7 @@ fn build_shell(
             }));
             geo.indices.extend(mesh_topo.shell_triangles.iter().map(|&k| base + k));
             if geo.index_count() > first {
-                meshes.push(MeshDraw { indices: first..geo.index_count(), texture: 0, key, sprite: Some(shell.sprite) });
+                meshes.push(MeshDraw { indices: first..geo.index_count(), texture: 0, key, sprite: Some(shell.sprite), plain: false });
             }
         }
     }
@@ -708,19 +745,7 @@ fn mesh_flags(src: &StudioSource, skinref: &[i16], mesh_skinref: i32) -> i32 {
 
 /// `R_StudioLighting` for one normal: `lightcos = normal · bone light vector`.
 fn studio_lighting(gamma: &GammaTables, light: &StudioLight, flags: i32, lightcos: f32) -> f32 {
-    let mut illum = light.ambient as f32;
-    let shade = light.shade as f32;
-    if flags & texture_flags::FLATSHADE != 0 {
-        illum += shade * 0.8;
-    } else {
-        let lightcos = lightcos.min(1.0);
-        illum += shade;
-        let r = (lightcos + LAMBERT - 1.0) / LAMBERT;
-        if r > 0.0 {
-            illum -= shade * r;
-        }
-        illum = illum.max(0.0);
-    }
+    let illum = if flags & texture_flags::FLATSHADE != 0 { light.ambient as f32 + light.shade as f32 * 0.8 } else { light.level(lightcos) };
     f32::from(gamma.light[((illum.min(255.0) * 4.0) as usize).min(1023)]) * (1.0 / 1023.0)
 }
 

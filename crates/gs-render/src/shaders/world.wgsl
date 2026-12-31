@@ -18,7 +18,9 @@ struct Model {
     blend: vec4<f32>,
     // rendercolor / 256 (kRenderTransColor)
     color: vec4<f32>,
-    // x: its water's wave height (curstate.scale; the world's movevars.waveHeight)
+    // x: its water's wave height (curstate.scale; the world's movevars.waveHeight), y: how far
+    // its scrolling faces are along their textures (texels), z: how much nearer than it is it is
+    // drawn (clip space z), lying flush on what is drawn before it
     wave: vec4<f32>,
 };
 
@@ -52,7 +54,9 @@ fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
     let world = (model.transform * vec4<f32>(in.pos, 1.0)).xyz;
     out.clip = frame.view_proj * vec4<f32>(world, 1.0);
-    out.uv = in.uv;
+    out.clip.z -= model.wave.z;
+    // ScrollOffset: aux is a scrolling face's 1 / texture width, 0 on the others.
+    out.uv = vec2<f32>(in.uv.x + fract(model.wave.y * in.aux), in.uv.y);
     out.lm = in.lm;
     out.world = world;
     return out;

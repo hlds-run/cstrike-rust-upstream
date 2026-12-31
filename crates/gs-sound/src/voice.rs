@@ -22,9 +22,9 @@ const OVERDRIVE_PI: f64 = 3.141_592_653_5;
 /// `g_VoiceSampleFormat.nSamplesPerSec` (never written).
 const OUTPUT_SAMPLE_RATE: u32 = 11025;
 
-/// The voice codec of this build: Steam voice through `ISteamUser` (`g_bUsingSteamVoice`), or
-/// without a Steam client the same wire format from `gs-voicecodec`.
-pub trait VoiceCodec {
+/// The player's own voice: Steam's through `ISteamUser` (`g_bUsingSteamVoice`), or without a
+/// Steam client the same wire format from `gs-voicecodec`.
+pub trait Microphone {
     /// `ISteamUser::StartVoiceRecording`.
     fn start_recording(&mut self);
     /// `ISteamUser::StopVoiceRecording`.
@@ -33,6 +33,10 @@ pub trait VoiceCodec {
     /// `GetVoice(true, out, …, uncompressed, …, 11025)` (its own result ignored):
     /// `(compressed bytes, uncompressed bytes)` written.
     fn get_voice(&mut self, out: &mut [u8], uncompressed: Option<&mut [u8]>) -> (usize, usize);
+}
+
+/// The voice codec of this build: a microphone, and what the others say from `gs-voicecodec`.
+pub trait VoiceCodec: Microphone {
     /// `DecompressVoice(data, out, 11025)` of a packet from `sender` (its entity, or
     /// [`TWEAK_ENTITY`] for the local mic; Steam's call takes none, the packet carries the
     /// SteamID): 16-bit mono bytes written to `out`, `None` when the result is not

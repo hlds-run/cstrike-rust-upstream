@@ -91,6 +91,15 @@ pub struct FaceLightmap {
     cached_dlight: u32,
 }
 
+impl FaceLightmap {
+    /// The face's light split by the light styles it goes with: where its samples start in the
+    /// lighting lump (RGB, a luxel after another, a style's whole lightmap after another's) and
+    /// the styles, 255 past the last; `None` for a face without samples.
+    pub fn samples(&self) -> Option<(usize, [u8; 4])> {
+        Some((self.samples?, self.styles))
+    }
+}
+
 pub struct Lightmaps {
     pub width: u32,
     pub height: u32,
@@ -103,7 +112,14 @@ pub struct Lightmaps {
     dirty: Vec<[u32; 4]>,
     /// `r_dlightframecount`.
     frame: u32,
+    /// The node over each BSP node and the node each face is of ([`NO_NODE`]: none), and the
+    /// frame each node was last on the way to a face asked for ([`Lightmaps::want`]).
+    parents: Vec<u32>,
+    face_nodes: Vec<u32>,
+    wanted: Vec<u32>,
 }
+
+const NO_NODE: u32 = u32::MAX;
 
 /// Faces that carry a lightmap (`GL_BuildLightmaps` skips sky/turbulent/special surfaces).
 pub fn face_is_lit(bsp: &Bsp, face: &Face) -> bool {
@@ -151,6 +167,18 @@ impl Lightmaps {
                 cached_dlight: 0,
             });
         }
+        let mut parents = vec![NO_NODE; bsp.nodes.len()];
+        let mut face_nodes = vec![NO_NODE; bsp.faces.len()];
+        for (i, n) in (0u32..).zip(&bsp.nodes) {
+            for child in n.children {
+                if let Some(parent) = usize::try_from(child).ok().and_then(|c| parents.get_mut(c)) {
+                    *parent = i;
+                }
+            }
+            for node in face_nodes.iter_mut().skip(usize::from(n.first_face)).take(usize::from(n.num_faces)) {
+                *node = i;
+            }
+        }
         let (width, height) = (ATLAS_WIDTH, atlas.height());
         let mut lm = Self {
             width,
@@ -161,10 +189,13 @@ impl Lightmaps {
             fullbright: bsp.lighting.is_empty(),
             dirty: Vec::new(),
             frame: 1,
+            wanted: vec![0; parents.len()],
+            parents,
+            face_nodes,
         };
         let w = ((white.1 * width + white.0) * 4) as usize;
         lm.pixels[w..w + 4].copy_from_slice(&[255; 4]);
-        lm.update(bsp, gamma, styles, &[], &[], true);
+        lm.update(bsp, gamma, styles, &[], &[], true, &[], std::iter::empty());
         lm.dirty.clear();
         Ok(lm)
     }
@@ -179,17 +210,33 @@ impl Lightmaps {
         self.frame = self.frame.wrapping_add(1);
     }
 
-    /// `R_MarkLights` over brush model `model` placed at `entity_origin` (rotation ignored, as in
-    /// `R_DrawBrushModel`).
-    pub fn mark_lights(&mut self, bsp: &Bsp, lights: &[DynamicLight], model: usize, entity_origin: Vec3) {
-        let Some(head) = bsp.models.get(model).map(|m| m.head_nodes[0]) else { return };
-        for light in lights.iter().filter(|l| l.slot < 32) {
-            self.mark_node(bsp, light, light.origin - entity_origin, head);
+    /// Asks for `faces` this frame, for [`Lightmaps::mark_lights`] of a model not drawn itself.
+    pub fn want(&mut self, faces: impl Iterator<Item = usize>) {
+        for face in faces {
+            let mut node = self.face_nodes.get(face).copied().unwrap_or(NO_NODE);
+            // Up to the head node, or to where another face's way was gone already.
+            while let Some(wanted) = self.wanted.get_mut(node as usize).filter(|w| **w != self.frame) {
+                *wanted = self.frame;
+                node = self.parents[node as usize];
+            }
         }
     }
 
-    fn mark_node(&mut self, bsp: &Bsp, light: &DynamicLight, origin: Vec3, mut node: i32) {
-        while let Some(n) = usize::try_from(node).ok().and_then(|i| bsp.nodes.get(i)) {
+    /// `R_MarkLights` over brush model `model` placed at `entity_origin` (rotation ignored, as in
+    /// `R_DrawBrushModel`): over all of it, or only on the way to the faces asked for
+    /// ([`Lightmaps::want`]), marked just the same.
+    pub fn mark_lights(&mut self, bsp: &Bsp, lights: &[DynamicLight], model: usize, entity_origin: Vec3, all: bool) {
+        let Some(head) = bsp.models.get(model).map(|m| m.head_nodes[0]) else { return };
+        for light in lights.iter().filter(|l| l.slot < 32) {
+            self.mark_node(bsp, light, light.origin - entity_origin, head, all);
+        }
+    }
+
+    fn mark_node(&mut self, bsp: &Bsp, light: &DynamicLight, origin: Vec3, mut node: i32, all: bool) {
+        while let Some((i, n)) = usize::try_from(node).ok().and_then(|i| Some((i, bsp.nodes.get(i)?))) {
+            if !all && self.wanted[i] != self.frame {
+                return;
+            }
             let Some(plane) = bsp.planes.get(n.plane as usize) else { return };
             let dist = origin.dot(Vec3::from(plane.normal)) - plane.dist;
             if dist > light.radius {
@@ -216,14 +263,17 @@ impl Lightmaps {
                     }
                 }
             }
-            self.mark_node(bsp, light, origin, i32::from(n.children[0]));
+            self.mark_node(bsp, light, origin, i32::from(n.children[0]), all);
             node = i32::from(n.children[1]);
         }
     }
 
     /// `R_RenderDynamicLightmaps` + `R_BuildLightMap`: re-bakes faces whose style values changed,
     /// that dynamic lights marked this frame, or that were built with dynamic light last time.
-    /// `lights` are this frame's live lights; `origins` the entity origin per brush model.
+    /// `lights` are this frame's live lights; `origins` the entity origin per brush model. The
+    /// faces of a brush model not `shown` this frame (each model's; one past them is) are left as
+    /// they are till it is, but for those `besides` names; `force` leaves none.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         bsp: &Bsp,
@@ -232,13 +282,21 @@ impl Lightmaps {
         lights: &[DynamicLight],
         origins: &[Vec3],
         force: bool,
+        shown: &[bool],
+        besides: impl Iterator<Item = usize>,
     ) {
         // r_dlightactive
         let active = lights.iter().filter(|l| l.slot < 32).fold(0u32, |m, l| m | 1 << l.slot);
         // `blocklights`: no face holds more than MAX_LUXELS (`build` skips larger ones).
         let mut blocklights = [[0i64; 3]; MAX_LUXELS as usize];
-        for (fi, slot) in self.faces.iter_mut().enumerate() {
-            let Some(f) = slot.as_mut() else { continue };
+        let faces = self.faces.len();
+        let walked = (0..faces).map(|face| (face, true)).chain(besides.map(|face| (face, false)));
+        for (fi, all) in walked {
+            let Some(f) = self.faces.get_mut(fi).and_then(Option::as_mut) else { continue };
+            // Each face once: with its model, or named besides it.
+            if all != (force || shown.get(f.model).copied().unwrap_or(true)) {
+                continue;
+            }
             let current = f.styles.map(|s| if s == 255 { 0 } else { styles[usize::from(s) % NUM_LIGHTSTYLES] });
             let lit_now = f.dlight_frame == self.frame;
             if !force && current == f.cached && !lit_now && f.cached_dlight == 0 {
@@ -402,8 +460,8 @@ mod tests {
     fn frame(lm: &mut Lightmaps, bsp: &Bsp, lights: &[DynamicLight], origin: Vec3) {
         let gamma = GammaTables::new(GammaSettings::default());
         lm.begin_frame();
-        lm.mark_lights(bsp, lights, 0, origin);
-        lm.update(bsp, &gamma, &[264; NUM_LIGHTSTYLES], lights, &[origin], false);
+        lm.mark_lights(bsp, lights, 0, origin, true);
+        lm.update(bsp, &gamma, &[264; NUM_LIGHTSTYLES], lights, &[origin], false, &[], std::iter::empty());
     }
 
     fn red_light(origin: Vec3) -> DynamicLight {
@@ -472,6 +530,54 @@ mod tests {
 
         frame(&mut lm, &bsp, &[], Vec3::ZERO);
         assert_eq!(luxel(&lm, 4, 4), base, "a vanished light is rebuilt away");
+    }
+
+    #[test]
+    fn a_face_left_out_takes_its_light_once_it_is_shown() {
+        let bsp = floor();
+        let gamma = GammaTables::new(GammaSettings::default());
+        let mut lm = Lightmaps::build(&bsp, &gamma, &[264; NUM_LIGHTSTYLES]).expect("lightmaps");
+        let base = luxel(&lm, 4, 4);
+        lm.update(&bsp, &gamma, &[0; NUM_LIGHTSTYLES], &[], &[], false, &[false], std::iter::empty());
+        assert_eq!(luxel(&lm, 4, 4), base, "not drawn: not built");
+        lm.update(&bsp, &gamma, &[0; NUM_LIGHTSTYLES], &[], &[], false, &[false], std::iter::once(0));
+        assert_eq!(luxel(&lm, 4, 4), [0, 0, 0, 255], "under a decal");
+        lm.update(&bsp, &gamma, &[264; NUM_LIGHTSTYLES], &[], &[], false, &[true], std::iter::empty());
+        assert_eq!(luxel(&lm, 4, 4), base, "with its model");
+    }
+
+    #[test]
+    fn a_face_asked_for_is_lit_as_with_its_whole_model() {
+        // The floor three times: at the head node, and under each of its sides in a node of its
+        // own whose plane stands across it.
+        let mut bsp = floor();
+        for (k, x) in [(1, 0.0), (2, 100.0)] {
+            bsp.planes.push(gs_formats::bsp::Plane { normal: [1.0, 0.0, 0.0], dist: x, kind: 0 });
+            bsp.faces.push(bsp.faces[0]);
+            let node = gs_formats::bsp::Node { plane: k, first_face: k as u16, ..bsp.nodes[0] };
+            bsp.nodes.push(node);
+        }
+        bsp.nodes[0].children = [1, 2];
+        let gamma = GammaTables::new(GammaSettings::default());
+        let pixels = |light: DynamicLight, faces: &[usize], all: bool| {
+            let mut lm = Lightmaps::build(&bsp, &gamma, &[264; NUM_LIGHTSTYLES]).expect("lightmaps");
+            lm.begin_frame();
+            lm.want(faces.iter().copied());
+            lm.mark_lights(&bsp, &[light], 0, Vec3::ZERO, all);
+            let marked: Vec<bool> = lm.faces.iter().flatten().map(|f| f.dlight_frame == lm.frame).collect();
+            lm.update(&bsp, &gamma, &[264; NUM_LIGHTSTYLES], &[light], &[], false, &[false], faces.iter().copied());
+            (lm.pixels, marked)
+        };
+        // Above the floor (out of the reach of what is under it), across it, and far off.
+        for at in [Vec3::new(64.0, 64.0, 120.0), Vec3::new(64.0, 64.0, 16.0), Vec3::new(150.0, 64.0, -30.0), Vec3::new(900.0, 0.0, 0.0)] {
+            for faces in [&[0][..], &[1], &[2], &[1, 2], &[]] {
+                let (whole, marked) = pixels(red_light(at), faces, true);
+                let (asked, only) = pixels(red_light(at), faces, false);
+                assert!(whole == asked, "{at} {faces:?}");
+                assert!(faces.iter().all(|&f| marked[f] == only[f]), "{at} {faces:?}");
+                assert!(!faces.is_empty() || only == [false; 3], "nothing asked for, nothing marked");
+            }
+        }
     }
 
     #[test]

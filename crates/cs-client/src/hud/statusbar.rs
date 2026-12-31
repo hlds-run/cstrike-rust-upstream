@@ -148,7 +148,8 @@ impl StatusBar {
             ((w - text_w) / 2, h / 2 + (center_id * text_h as f32) as i32)
         };
         // Bottom left it sits where the engine's money may be.
-        let [x, y] = super::clear::clear_of([x, y, text_w, text_h], &eng.text_boxes(), (w, h));
+        let [dx, dy] = super::clear::clear_of(&[[x, y, text_w, text_h]], &eng.text_boxes(), (w, h));
+        let (x, y) = (x + dx, y + dy);
         let c = self.color.unwrap_or(YELLOW);
         let screen = eng.screen();
         screen.set_text_color(c[0], c[1], c[2]);

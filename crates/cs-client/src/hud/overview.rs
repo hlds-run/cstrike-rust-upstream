@@ -135,14 +135,15 @@ pub fn decode_map_bmp(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let palette_at = bmp::FILE_HEADER_SIZE + info_size;
     let palette = data.get(palette_at..palette_at + colors * 4)?;
     let stride = w.div_ceil(4) * 4;
-    let mut rgba = vec![0u8; w * h * 4];
+    // All of the rows there before room is made for what the header says of them.
+    let rows = data.get(bits_offset..)?.get(..stride.checked_mul(h)?)?;
+    let mut rgba = Vec::with_capacity(w * h * 4);
     for y in 0..h {
         // Bottom-up unless the height is negative.
-        let src_row = if height > 0 { h - 1 - y } else { y };
-        let row = data.get(bits_offset + src_row * stride..bits_offset + src_row * stride + w)?;
-        for (x, &index) in row.iter().enumerate() {
+        let row = if height > 0 { h - 1 - y } else { y } * stride;
+        for &index in &rows[row..row + w] {
             let p = palette.get(usize::from(index) * 4..usize::from(index) * 4 + 4).unwrap_or(&[0; 4]);
-            rgba[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[p[2], p[1], p[0], 255]);
+            rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
         }
     }
     Some((w as u32, h as u32, rgba))
@@ -257,7 +258,7 @@ impl Hud {
             }
             0 if model == "models/w_c4.mdl" => "sprites/ic4.spr",
             0 if model == "models/w_backpack.mdl" => "sprites/ibackpack.spr",
-            0 if model.get(..14) == Some("models/hostage") || model.get(..16) == Some("models/scientist") => "sprites/ihostage.spr",
+            0 if crate::models::is_hostage(model) => "sprites/ihostage.spr",
             _ => return,
         };
         let now = f64::from(eng.client_time());

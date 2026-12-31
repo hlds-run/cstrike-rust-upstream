@@ -182,6 +182,11 @@ impl Decals {
         *self = Self { limit, ..Self::default() };
     }
 
+    /// The BSP faces that have any.
+    pub fn faces(&self) -> impl Iterator<Item = usize> {
+        self.surfaces.keys().copied()
+    }
+
     /// Decals by model, then surface order: `(model, texture, polygon)`.
     pub fn polygons(&self) -> impl Iterator<Item = (usize, usize, &[WorldVertex])> {
         let mut faces: Vec<&usize> = self.surfaces.keys().collect();

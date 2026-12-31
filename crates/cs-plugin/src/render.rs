@@ -8,8 +8,10 @@
 
 use std::sync::Arc;
 
+pub use cs_client::smokes::Smoke;
 use cs_client::weapons::WeaponAction;
-use gs_render::{BrushInstance, LayerDraw, Stage, StudioLight, View};
+use gs_pmove::Physent;
+use gs_render::{BrushInstance, DynamicLight, LayerDraw, Stage, StudioLight, View};
 use gs_studio::anim::Mat3x4;
 use gs_studio::model::StudioModel;
 
@@ -165,12 +167,86 @@ pub struct Impact {
     pub texture_type: u8,
 }
 
-/// A smoke grenade's detonation a plugin draws the smoke of ([`crate::Takeover::GrenadeSmokes`]):
-/// where, and the client's time then.
+/// A bullet's impact on the world or a brush entity, going in or coming out, a plugin shows what
+/// it throws up of ([`crate::Takeover::ImpactEffects`]): where, the surface's normal, where the
+/// trace that met it started (the shot's source, or beyond a surface it came out of), where the
+/// bullet was fired, and its texture type (`PM_FindTextureType`'s `C`, `M`, …; 0 when it has none).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Smoke {
+pub struct Strike {
     pub origin: [f32; 3],
-    pub time: f64,
+    pub normal: [f32; 3],
+    pub from: [f32; 3],
+    pub fired: [f32; 3],
+    pub texture_type: u8,
+}
+
+/// A shot a player fired, whose tracers a plugin draws ([`crate::Takeover::Tracers`]): the
+/// player and whether the view looks out of them, the gun as its view model is named (`ak47`:
+/// `v_ak47.mdl`), whether its silencer is on and whether it is the left one of the elites, and
+/// its bullets, each from where it is fired to the first thing it meets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shot {
+    pub entity: usize,
+    pub viewed: bool,
+    pub weapon: String,
+    pub silenced: bool,
+    pub left: bool,
+    pub bullets: Vec<([f32; 3], [f32; 3])>,
+}
+
+/// What an icon over a player tells: their voice, or their radio command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverheadKind {
+    Voice,
+    Radio,
+}
+
+/// An icon the engine has over a player this frame, which a plugin draws
+/// ([`crate::Takeover::OverheadIcons`]): over whom, which, and where.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverheadIcon {
+    pub player: usize,
+    pub kind: OverheadKind,
+    pub origin: [f32; 3],
+}
+
+/// What happened since the last frame that a plugin shows its own way: the engine notes it here
+/// in place of showing it ([`crate::Takeover`]), and every plugin sees it with the next frame
+/// drawn ([`RenderFrame::happened`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Happened {
+    /// The bullets' impacts on the world, and whether the decals were all removed
+    /// (`EV_RemoveAllDecals`) before them, when a plugin places their decals.
+    pub impacts: Vec<Impact>,
+    pub decals_removed: bool,
+    /// The bullets' impacts, when a plugin shows what they throw up.
+    pub strikes: Vec<Strike>,
+    /// The shots heard, when a plugin draws their tracers.
+    pub shots: Vec<Shot>,
+    /// Where electric sparks flew, when a plugin shows them.
+    pub sparks: Vec<[f32; 3]>,
+    /// The grenades' detonations, when a plugin draws them.
+    pub detonations: Vec<Detonation>,
+    /// The hits that drew blood, when a plugin shows the blood.
+    pub bleeds: Vec<Bleed>,
+}
+
+/// What a frame shows with nothing noted for it ([`RenderFrame::new`]).
+static NOTHING: Happened =
+    Happened { impacts: Vec::new(), decals_removed: false, strikes: Vec::new(), shots: Vec::new(), sparks: Vec::new(), detonations: Vec::new(), bleeds: Vec::new() };
+
+impl Happened {
+    /// Every decal is gone from the level, those of the impacts so far with them.
+    pub fn remove_decals(&mut self) {
+        self.decals_removed = true;
+        self.impacts.clear();
+    }
+
+    /// The frame is not drawn: what was only to be seen in it goes with it, rather than all at
+    /// once in the next one drawn. That the decals were removed is still to be told.
+    pub fn undrawn(&mut self) {
+        *self = Happened { decals_removed: self.decals_removed, ..Happened::default() };
+    }
 }
 
 /// The view a view model hangs from and what of the player moves it.
@@ -235,6 +311,9 @@ pub struct StudioProp<'a> {
     pub unseen: bool,
     /// How opaque the engine draws it ([`PlayerModel::opacity`]).
     pub opacity: f32,
+    /// The entity, for a hostage (`models/hostage*.mdl`, `models/scientist*.mdl`), which is shown
+    /// faded too.
+    pub hostage: Option<usize>,
 }
 
 /// The frame the engine is about to draw, shown to every plugin in turn: each sees what those
@@ -261,24 +340,35 @@ pub struct RenderFrame<'a> {
     pub props: &'a [StudioProp<'a>],
     /// The brush entities (doors, walls, water) the engine is about to draw.
     pub brushes: &'a [BrushInstance],
+    /// What the game's traces go by (pmove's physents: the world, then the entities the server
+    /// shows), for a plugin's own.
+    pub physents: &'a [Physent],
+    /// The dynamic lights alive (`R_PushDlights`: explosions, flashlights, `TE_DLIGHT`, the
+    /// entities' effects, the night vision's): what the engine adds to its world's lightmaps and
+    /// to the light of its models, for a plugin that draws them its own way.
+    pub dlights: &'a [DynamicLight],
+    /// The light the engine would draw a model at a place in (`StudioDynamicLight`), for what a
+    /// plugin puts in the world itself.
+    pub light_at: &'a dyn Fn([f32; 3]) -> StudioLight,
+    /// The same without the dynamic lights alive, for what keeps it longer than they last.
+    pub still_light_at: &'a dyn Fn([f32; 3]) -> StudioLight,
+    /// The night vision is on (`NVGToggle`): its tint goes over the finished frame, its light is
+    /// among [`RenderFrame::dlights`].
+    pub night_vision: bool,
     /// The map's weather (`CEnvironment`'s `m_iWeatherType`): 1 rain, 2 snow, else none.
     pub weather: i32,
     /// The world's muzzle flashes this frame, when a plugin draws them.
     pub flashes: &'a [WorldFlash],
-    /// The bullets' impacts on the world since the last frame, and whether the decals were
-    /// all removed (`EV_RemoveAllDecals`) before them, when a plugin places their decals.
-    pub impacts: &'a [Impact],
-    pub decals_removed: bool,
-    /// The smoke grenades' detonations since the last frame, when a plugin draws their smokes.
+    /// What happened since the last frame, for the plugins showing it their own way.
+    pub happened: &'a Happened,
+    /// The icons over the players this frame, when a plugin draws them.
+    pub icons: &'a [OverheadIcon],
+    /// The smoke grenades' smokes standing ([`RenderFrame::set_smokes`]).
     pub smokes: &'a [Smoke],
     /// The sniper scope, while the HUD shows it.
     pub scope: Option<Scope>,
     /// The local player's gun as it aims this frame, while the view looks out of them.
     pub aim: Option<Aim>,
-    /// The grenades' detonations since the last frame, when a plugin draws them.
-    pub detonations: &'a [Detonation],
-    /// The hits that drew blood since the last frame, when a plugin shows the blood.
-    pub bleeds: &'a [Bleed],
     /// A flashbang's blinding of the view, when a plugin draws it.
     pub flash: Option<Flash>,
     /// The view model, with the plugin that named its stand-in.
@@ -296,8 +386,12 @@ pub struct Claims {
     pub view_model: bool,
     /// One per player model.
     pub players: Vec<bool>,
+    /// One per player model: how the engine draws it in one colour ([`RenderFrame::tint_player`]).
+    pub tints: Vec<Option<PlayerTint>>,
     /// One per other studio model ([`RenderFrame::props`]).
     pub props: Vec<bool>,
+    /// One per smoke grenade's smoke ([`RenderFrame::smokes`]).
+    pub smokes: Vec<bool>,
     /// One per brush entity: its surfaces (the engine's decals still go over them).
     pub brushes: Vec<bool>,
     /// The draws, each at its stage, in the order they were added.
@@ -322,6 +416,7 @@ impl<'a> RenderFrame<'a> {
     ) -> RenderFrame<'a> {
         let claims = Claims {
             players: vec![false; players.len()],
+            tints: vec![None; players.len()],
             brushes: vec![false; brushes.len()],
             ..Claims::default()
         };
@@ -335,15 +430,18 @@ impl<'a> RenderFrame<'a> {
             local_player: 0,
             props: &[],
             brushes,
+            physents: &[],
+            dlights: &[],
+            light_at: &|_| StudioLight::FULLBRIGHT,
+            still_light_at: &|_| StudioLight::FULLBRIGHT,
+            night_vision: false,
             weather: 0,
             flashes: &[],
-            impacts: &[],
-            decals_removed: false,
+            happened: &NOTHING,
+            icons: &[],
             smokes: &[],
             scope: None,
             aim: None,
-            detonations: &[],
-            bleeds: &[],
             flash: None,
             view_model,
             plugin: 0,
@@ -374,6 +472,17 @@ impl<'a> RenderFrame<'a> {
         }
     }
 
+    /// Player model `i` drawn in one colour, as `tint` asks: by the engine (its own model), or by
+    /// a plugin after this one that takes the player and draws it its own way, in that colour
+    /// ([`RenderFrame::player_tint`]). Not for a model a plugin took already.
+    pub fn tint_player(&mut self, i: usize, tint: PlayerTint) {
+        if !self.player_taken(i)
+            && let Some(slot) = self.claims.tints.get_mut(i)
+        {
+            *slot = Some(tint);
+        }
+    }
+
     /// The frame's other studio models, for the plugins to take.
     pub fn set_props(&mut self, props: &'a [StudioProp<'a>]) {
         self.props = props;
@@ -392,9 +501,29 @@ impl<'a> RenderFrame<'a> {
         self.claims.props.get(i).copied().unwrap_or(false)
     }
 
+    /// The smoke grenades' smokes standing this frame, for the plugins to take.
+    pub fn set_smokes(&mut self, smokes: &'a [Smoke]) {
+        self.smokes = smokes;
+        self.claims.smokes = vec![false; smokes.len()];
+    }
+
+    /// The engine leaves the cloud of smoke `i` out of this frame (the original's, or the
+    /// server's own); it shows again in the first frame no plugin takes it.
+    pub fn take_smoke(&mut self, i: usize) {
+        if let Some(taken) = self.claims.smokes.get_mut(i) {
+            *taken = true;
+        }
+    }
+
     /// A plugin took player model `i` already.
     pub fn player_taken(&self, i: usize) -> bool {
         self.claims.players.get(i).copied().unwrap_or(false)
+    }
+
+    /// The one colour a plugin had player model `i` drawn in ([`RenderFrame::tint_player`]): a
+    /// plugin that draws the player its own way takes it and draws it so.
+    pub fn player_tint(&self, i: usize) -> Option<PlayerTint> {
+        self.claims.tints.get(i).copied().flatten()
     }
 
     /// The engine leaves brush entity `i`'s surfaces out (its decals stay).
@@ -414,7 +543,6 @@ impl<'a> RenderFrame<'a> {
         self.claims.world
     }
 
-    /// A draw at a stage of the frame's pass, after those added before it.
     /// Triangles (a list, three vertices each) the engine draws with its beams and tracers:
     /// in the world's depth, coloured by their vertices (no texture: the `uv`s are let be),
     /// blended `blend` (additive: a glow).
@@ -428,8 +556,27 @@ impl<'a> RenderFrame<'a> {
         }
     }
 
+    /// A draw at a stage of the frame's pass, after those added before it.
     pub fn draw(&mut self, stage: Stage, layer: Arc<dyn LayerDraw>) {
         self.claims.layers.push((stage, layer));
+    }
+
+    /// How many draws there are so far, and those from the `n`th on.
+    pub(crate) fn layers(&self) -> usize {
+        self.claims.layers.len()
+    }
+
+    pub(crate) fn layers_from(&mut self, n: usize) -> &mut [(Stage, Arc<dyn LayerDraw>)] {
+        self.claims.layers.get_mut(n..).unwrap_or_default()
+    }
+
+    /// The resolve asked for so far, and another in its place.
+    pub(crate) fn resolve(&self) -> Option<Arc<dyn gs_render::HdrResolve>> {
+        self.claims.hdr.clone()
+    }
+
+    pub(crate) fn set_resolve(&mut self, resolve: Option<Arc<dyn gs_render::HdrResolve>>) {
+        self.claims.hdr = resolve;
     }
 
     /// The layers go into a high-range target of their own, resolved into the frame by
@@ -438,10 +585,38 @@ impl<'a> RenderFrame<'a> {
         self.claims.hdr = Some(resolve);
     }
 
+    /// The size the layers are drawn at: the frame's, or its high-range target's
+    /// ([`RenderFrame::draw_in_high_range`]).
+    pub fn layers_size(&self) -> (u32, u32) {
+        let size = (self.width, self.height);
+        self.claims.hdr.as_ref().map_or(size, |r| gs_render::scaled(size, r.scale()))
+    }
+
     /// What the plugins took and drew.
     pub fn finish(self) -> Claims {
         self.claims
     }
+}
+
+/// How the engine draws a player model in one colour ([`RenderFrame::tint_player`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerTint {
+    /// The colour, 0..1 a channel.
+    pub color: [f32; 3],
+    pub material: TintMaterial,
+}
+
+/// The look of a [`PlayerTint`]: all depth-tested like any model, never through walls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TintMaterial {
+    /// The colour shaded by the model's light (its textures white).
+    Lit,
+    /// The colour flat, unshaded.
+    Flat,
+    /// Lit, in a glow shell of the colour (the engine's `kRenderFxGlowShell`).
+    Glow,
+    /// The model as it is, in a glow shell of the colour.
+    Shell,
 }
 
 #[cfg(test)]
@@ -490,5 +665,26 @@ mod tests {
         assert!(!frame.claims.view_model, "another plugin's take is ignored");
         frame.take_view_model();
         assert!(frame.finish().view_model);
+    }
+
+    #[test]
+    fn what_happens_in_a_frame_not_drawn_is_not_shown_in_the_next_but_that_the_decals_went() {
+        let impact = Impact { origin: [1.0; 3], normal: [0.0, 0.0, 1.0], texture_type: b'C' };
+        let mut happened = Happened { sparks: vec![[2.0; 3]], impacts: vec![impact], ..Happened::default() };
+        happened.undrawn();
+        assert_eq!(happened, Happened::default());
+        happened.sparks.push([3.0; 3]);
+        happened.remove_decals();
+        happened.undrawn();
+        assert_eq!(happened, Happened { decals_removed: true, ..Happened::default() });
+    }
+
+    #[test]
+    fn the_decals_removed_are_the_impacts_before_not_those_after() {
+        let at = |x: f32| Impact { origin: [x, 0.0, 0.0], normal: [0.0, 0.0, 1.0], texture_type: b'C' };
+        let mut happened = Happened { impacts: vec![at(1.0)], sparks: vec![[2.0; 3]], ..Happened::default() };
+        happened.remove_decals();
+        happened.impacts.push(at(3.0));
+        assert_eq!(happened, Happened { impacts: vec![at(3.0)], decals_removed: true, sparks: vec![[2.0; 3]], ..Happened::default() });
     }
 }

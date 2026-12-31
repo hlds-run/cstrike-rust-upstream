@@ -1,8 +1,8 @@
 //! Steam through the local Steam client: authentication for the connect packet
 //! (docs/re/net-transport.md §7) — `ISteamUser::InitiateGameConnection_DEPRECATED` makes the
 //! ticket the server validates, `TerminateGameConnection_DEPRECATED` and `AdvertiseGame` end the
-//! session — the voice codec (docs/re/audio.md §11): `ISteamUser` recording, `GetVoice` and
-//! `DecompressVoice` — the server browser's matchmaking (docs/re/serverbrowser.md §8), and the
+//! session — the microphone (docs/re/audio.md §11): `ISteamUser` recording and `GetVoice` — the
+//! server browser's matchmaking (docs/re/serverbrowser.md §8), and the
 //! persona name and the players' avatars (`ISteamFriends`, `ISteamUtils`; client-hud.md's
 //! `CAvatarImage`).
 //!
@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gs_client::auth::Authenticator;
-use gs_sound::voice::VoiceCodec;
+use gs_sound::voice::Microphone;
 
 mod ffi;
 
@@ -52,7 +52,7 @@ pub struct SteamAuthenticator {
     session: Option<Session>,
 }
 
-/// [`VoiceCodec`] over the same Steam client.
+/// [`Microphone`] over the same Steam client.
 pub struct SteamVoice {
     api: Rc<ffi::SteamApi>,
 }
@@ -270,7 +270,7 @@ impl Authenticator for SteamAuthenticator {
     }
 }
 
-impl VoiceCodec for SteamVoice {
+impl Microphone for SteamVoice {
     fn start_recording(&mut self) {
         self.api.start_voice_recording();
     }
@@ -286,12 +286,5 @@ impl VoiceCodec for SteamVoice {
         }
         let (_, written, uncomp) = self.api.get_voice(out, uncompressed, VOICE_RATE);
         ((written as usize).min(out.len()), uncomp as usize)
-    }
-
-    fn decompress(&mut self, _sender: i32, data: &[u8], out: &mut [u8]) -> Option<usize> {
-        match self.api.decompress_voice(data, out, VOICE_RATE) {
-            (VOICE_OK, written) => Some((written as usize).min(out.len())),
-            _ => None,
-        }
     }
 }

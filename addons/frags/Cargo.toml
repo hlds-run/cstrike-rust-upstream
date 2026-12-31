@@ -1,0 +1,16 @@
+[package]
+name = "frags"
+description = "A frag counter: the example of a plugin"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cstrike-engine.workspace = true
+
+[lints]
+workspace = true

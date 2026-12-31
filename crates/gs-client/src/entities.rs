@@ -499,6 +499,8 @@ impl Entities {
             let studio = is_studio(ctx.model_names, state.modelindex());
             let ent = self.slot(n);
             ent.curstate = state.clone();
+            // (The original stamps the frame's own state, `CL_ProcessPacket`.)
+            ent.curstate.set_msg_time(mtime as f32);
             let parametric = ent.curstate.impacttime() != 0.0 && ent.curstate.starttime() != 0.0;
             if !parametric {
                 if ent.curstate.animtime() == ent.prevstate.animtime() && ent.curstate.origin() != ent.prevstate.origin() {

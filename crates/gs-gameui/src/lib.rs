@@ -24,6 +24,7 @@ pub mod options_video;
 pub mod options_voice;
 pub mod playerlist;
 pub mod plugin_panels;
+pub mod plugins;
 pub mod serverbrowser;
 pub mod taskbar;
 
@@ -94,6 +95,8 @@ pub enum HostRequest {
     VoiceTweak(bool),
     /// `IVoiceTweak::SetControlFloat(1, v)`: `voice_scale.value` written directly.
     VoiceScale(f32),
+    /// Not in the original: the plugins' window asks `order` of the plugin in `file`.
+    Plugin { file: String, order: plugins::Order },
 }
 
 /// `vmode_t`.
@@ -285,6 +288,10 @@ pub struct GameUi {
     connection: (i32, i32),
     /// The plugins' panels under the pause menu ([`GameUi::set_plugin_panels`]).
     plugin_panels: Option<PanelId>,
+    /// The plugins' window ([`GameUi::toggle_plugins`]), and whether it was opened out of the
+    /// game, which it goes back to.
+    plugins: Option<PanelId>,
+    plugins_over_game: bool,
 }
 
 impl GameUi {
@@ -358,6 +365,8 @@ impl GameUi {
             matchmaking: None,
             connection: (0, 0),
             plugin_panels: None,
+            plugins: None,
+            plugins_over_game: false,
         };
         gameui.game_ui_activate();
         if console {
@@ -448,6 +457,43 @@ impl GameUi {
                 }
                 self.plugin_panels = shown.then(|| PluginPanels::create(&mut self.ui, self.base_panel, &self.host, panels, s));
             }
+        }
+    }
+
+    /// The plugins' window (not in the original) opened, over the game or its menu, or closed.
+    pub fn toggle_plugins(&mut self, s: &mut dyn Surface) {
+        if self.plugins_shown() {
+            if let Some(d) = self.plugins {
+                self.ui.set_visible(d, false);
+            }
+            return;
+        }
+        self.plugins_over_game = !self.is_game_ui_active();
+        self.activate_game_ui(s);
+        let d = match self.plugins.filter(|&d| self.ui.exists(d)) {
+            Some(d) => d,
+            None => {
+                let d = plugins::PluginsDialog::create(&mut self.ui, self.taskbar, &self.host);
+                taskbar::center(&mut self.ui, d);
+                self.plugins = Some(d);
+                d
+            }
+        };
+        self.ui.send(d, &gs_vgui::Msg::new("Activate"), None, s);
+    }
+
+    pub fn plugins_shown(&self) -> bool {
+        self.plugins.is_some_and(|d| self.ui.is_fully_visible(d))
+    }
+
+    /// The plugins as their window shows them, while it does.
+    pub fn show_plugins(&mut self, rows: Vec<plugins::PluginRow>, dev: bool) {
+        if let Some(d) = self.plugins {
+            self.ui.with_ctrl(d, |c, ui| {
+                if let Some(dialog) = c.as_any_mut().downcast_mut::<plugins::PluginsDialog>() {
+                    dialog.show(ui, d, rows, dev);
+                }
+            });
         }
     }
 
@@ -825,6 +871,12 @@ impl GameUi {
     /// `CBaseUI::Paint`: `IGameUI::RunFrame`, `IVGui::RunFrame`, bounds, `PaintTraverse`.
     /// Returns GameUI's requests to the engine.
     pub fn paint(&mut self, s: &mut dyn Surface) -> Vec<HostRequest> {
+        if self.plugins_over_game && !self.plugins_shown() {
+            self.plugins_over_game = false;
+            if self.is_game_ui_active() {
+                self.hide_game_ui();
+            }
+        }
         let (w, h) = s.screen_size();
         self.ui.screen = (w, h);
         self.ui.set_size(self.base_panel, w, h);

@@ -1,5 +1,7 @@
 # Rust
 /target/
+# Where the README lays the game out.
+/game/
 /screenshots/
 
 # Valve binaries and derived artifacts: copyrighted, never commit

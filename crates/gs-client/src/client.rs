@@ -33,6 +33,7 @@ use crate::voice::VoiceSend;
 
 mod connection;
 mod download;
+mod hang;
 mod playback;
 mod receive;
 mod send;
@@ -259,6 +260,9 @@ pub enum ClientEvent {
     Ui(UiEvent),
     /// Everything not consumed by the engine layer (HUD, sounds, effects, ...).
     Message(ServerMessage),
+    /// The `ScreenFade` message's data: the engine's own (the HUD does not hook it), told to a
+    /// host whose plugins hear the server's messages.
+    ScreenFade(Vec<u8>),
     /// `Con_DPrintf` (shown with `developer` on).
     DevPrint(String),
     /// A demo frame or demo-segment action for the host, in file order.
@@ -372,6 +376,10 @@ pub struct Client {
     /// Not in the original: a plugin's target sequence for the next ready movement command.
     pub move_sequence: Option<u32>,
     sent_move: bool,
+    /// Not in the original: fewer commands while the connection hangs, and the sequence of the
+    /// one the next frame still shares.
+    hang: hang::Hang,
+    shared_command: Option<u32>,
     /// `cl_lerp_smoothed`: the interpolation amount sent as `lerp_msec`, slewed toward
     /// `ex_interp` (a float in the original).
     lerp: f32,
@@ -520,6 +528,8 @@ impl Client {
             move_ack_latency: None,
             move_sequence: None,
             sent_move: false,
+            hang: hang::Hang::default(),
+            shared_command: None,
             lerp: 0.1,
             ex_interp: 0.1,
             next_cmd: UserCmd::default(),
@@ -1292,6 +1302,11 @@ impl Client {
         std::mem::take(&mut self.sent_move)
     }
 
+    /// Another authenticator in the place of the one it had (its session goes on with this one).
+    pub fn set_authenticator(&mut self, auth: Box<dyn Authenticator>) {
+        self.auth = auth;
+    }
+
     /// Whether the connect ticket is the Steam user's own ([`Authenticator::steam_user_ticket`]).
     pub fn steam_user_ticket(&self) -> bool {
         self.auth.steam_user_ticket()
@@ -1404,12 +1419,15 @@ impl Client {
             || self.demo.playing()
             || self.spectator()
             || self.level.intermission != 0
+            || self.hanging().is_some_and(|quiet| quiet > hang::PREDICTED)
         {
             return;
         }
         let Some(chan) = self.netchan.as_ref() else {
             return;
         };
+        // A new packet's prediction goes up to this frame's command, also one still shared.
+        let unsent = repredicting && self.shared_command == Some(chan.outgoing_sequence);
         let maxclients = usize::from(self.proto.maxclients);
         let input = PredictInput {
             frame: self.proto.current_frame(),
@@ -1421,7 +1439,7 @@ impl Client {
             maxclients,
             playernum: usize::from(self.proto.playernum),
             incoming_acknowledged: chan.incoming_acknowledged,
-            outgoing_sequence: chan.outgoing_sequence,
+            outgoing_sequence: chan.outgoing_sequence.wrapping_add(u32::from(unsent)),
             realtime: self.now,
             frametime: self.frametime,
             interp_time: (self.clock.time - self.ex_interp) as f32,
@@ -1715,17 +1733,11 @@ fn string_to_adr(name: &str) -> Option<SocketAddrV4> {
     })
 }
 
-/// `NET_StringToAdr` as `listen` uses it: no `:port` leaves the port 0.
-fn string_to_adr_no_port(name: &str) -> Option<SocketAddrV4> {
-    let with_port = if name.contains(':') {
-        name.to_owned()
-    } else {
-        format!("{name}:0")
-    };
-    with_port.to_socket_addrs().ok()?.find_map(|a| match a {
-        SocketAddr::V4(v4) => Some(v4),
-        SocketAddr::V6(_) => None,
-    })
+/// `NET_StringToAdr` of an address a server gives: `ip[:port]` as `NET_AdrToString` writes it,
+/// no `:port` leaves the port 0. A name is not looked up (requested change, "Security"): the
+/// game would stand still for as long as it takes, [measured: 14 s] for one nobody knows.
+fn numeric_adr(text: &str) -> Option<SocketAddrV4> {
+    text.parse().ok().or_else(|| Some(SocketAddrV4::new(text.parse().ok()?, 0)))
 }
 
 /// `CL_CheckPredictionError` (its body is repeated at the end of `CL_RedoPrediction`); with
@@ -1786,111 +1798,17 @@ fn voice_into_datagram(datagram: &mut Vec<u8>, state: State, voice: &mut dyn Voi
     }
 }
 
-/// `IsSafeFileToDownload` (docs/re/engine-core.md §1.8) with an allowlist instead of its
-/// blocklist, plus Windows device names. Only the formats the game reads are written: a
-/// blocklist misses types Windows acts on by itself (`.url`/`.scf`/`.library-ms` make Explorer
-/// authenticate to the server's SMB share just by showing the folder) or on a click (`.lnk`,
-/// `.hta`, `.ps1`, `.cmd`, `.scr`, `.msi`, `.reg`, …). Nothing goes into `resource/` either:
-/// the download directory outranks `valve`, and a GameUI layout from there could put an
-/// `engine <command>` button, run with local privileges, into a dialog. docs/deviations.md
-/// "Security".
-fn is_safe_download(name: &str) -> bool {
-    const ALLOWED: [&str; 11] = [
-        "bsp", "mdl", "spr", "wav", "mp3", "wad", "tga", "bmp", "txt", "res", "sc",
-    ];
-    // The engine's own files, and the menus whose entries run as local commands.
-    const PROTECTED: [&str; 6] = [
-        "halflife.wad",
-        "pak0.pak",
-        "xeno.wad",
-        "commandmenu.txt",
-        "spectatormenu.txt",
-        "spectcammenu.txt",
-    ];
-    let lower = truncate_encoded(name, 259).to_ascii_lowercase();
-    let single_dot = lower.find('.') == lower.rfind('.');
-    let extension = lower.rsplit_once('.').map(|(_, ext)| ext);
-    // Windows drops a component's trailing spaces and dots: `resource /` is `resource/`.
-    let in_resource = lower
-        .split(['/', '\\'])
-        .find(|p| !p.is_empty())
-        .is_some_and(|p| p.trim_end_matches([' ', '.']) == "resource");
-    !lower.is_empty()
-        && !lower.contains(':')
-        && !lower.contains("..")
-        && !lower.contains('~')
-        && !lower.starts_with(['/', '\\'])
-        && single_dot
-        && extension.is_some_and(|ext| ALLOWED.contains(&ext))
-        && !PROTECTED.iter().any(|p| lower.contains(p))
-        && !in_resource
-        && !lower.split(['/', '\\']).any(gs_fs::is_device_name)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::is_safe_download;
+    use super::numeric_adr;
 
     #[test]
-    fn download_name_filter() {
-        assert!(is_safe_download("maps/de_custom.bsp"));
-        assert!(is_safe_download("sound\\misc\\x.wav"));
-        assert!(is_safe_download("events/ak47.sc"));
-        assert!(
-            is_safe_download("sound/console.wav"),
-            "a device name only as the whole stem"
-        );
-        assert!(is_safe_download("models/comx.mdl"));
-        for bad in [
-            "../x.wav",
-            "c:/x.wav",
-            "/x.wav",
-            "a.b.wav",
-            "maps/x.cfg",
-            "x.dll.bsp",
-            "models/a~b.mdl",
-            "halflife.wad",
-            "README",
-        ] {
-            assert!(!is_safe_download(bad), "{bad}");
-        }
-        // Types Windows runs or Explorer resolves (an SMB icon fetch leaks the NTLM hash).
-        for bad in [
-            "sound/x.url",
-            "maps/x.scf",
-            "x.library-ms",
-            "x.lnk",
-            "x.hta",
-            "x.ps1",
-            "x.cmd",
-            "x.scr",
-            "x.msi",
-            "x.reg",
-            "x.js",
-            "x.wav.",
-            "sound/x.wav/",
-        ] {
-            assert!(!is_safe_download(bad), "{bad}");
-        }
-        for device in [
-            "sound/con.wav",
-            "NUL",
-            "maps/com1.bsp",
-            "aux/x.wav",
-            "sound\\LPT9.wav",
-            "gfx/conout$.tga",
-        ] {
-            assert!(!is_safe_download(device), "{device}");
-        }
-        assert!(is_safe_download("maps/de_custom.res") && is_safe_download("sprites/hud.txt"));
-        assert!(!is_safe_download("commandmenu.txt") && !is_safe_download("SpectatorMenu.txt"));
-        for ui in [
-            "resource/LoadingDialog.res",
-            "RESOURCE\\ui\\x.res",
-            "resource /x.res",
-            "resource/x.tga",
-        ] {
-            assert!(!is_safe_download(ui), "{ui}");
+    fn a_servers_address_is_in_numbers_or_nothing() {
+        let adr = |text: &str| numeric_adr(text).map(|a| a.to_string());
+        assert_eq!(adr("239.1.2.3:27025").as_deref(), Some("239.1.2.3:27025"));
+        assert_eq!(adr("239.1.2.3").as_deref(), Some("239.1.2.3:0"));
+        for name in ["", "localhost", "host.example", "host.example:27015", "::1", "1.2.3", "1.2.3.4:99999", "1.2.3.4 5"] {
+            assert_eq!(adr(name), None, "{name}");
         }
     }
 }

@@ -1,8 +1,15 @@
 //! The game's plugin interface (not in the original; docs/deviations.md "Plugins"). A plugin is
-//! built into the game and hooks it where the game asks: nothing of the original changes unless
-//! a plugin says so, and the game and the client know no plugin by name. Every hook that runs
-//! with the game going gets the engine as one [`Host`] (window, GPU, files, screen, cvars, the
-//! original's text, console text to run). The hooks:
+//! a library of its own the game loads and hooks it where the game asks: nothing of the original
+//! changes unless a plugin says so, and the game and the client know no plugin by name.
+//!
+//! The simple hooks, those whose names start with `on_`, are enough for most: they tell what
+//! happened — a kill, a hit, a round, the bomb, a chat line — and let a plugin draw over the HUD
+//! ([`Draw`]), with the game as one [`Game`] to ask and to have things done. What settings and
+//! commands a plugin has it says in [`Plugin::setup`]. `addons/frags` is an example.
+//!
+//! The others go as deep as the engine does. Every one that runs with the game going gets the
+//! engine as one [`Host`] (window, GPU, files, screen, cvars, the original's text, console text
+//! to run):
 //!
 //! - setup: the backends a plugin can draw on, linear-light blending of the 2D overlay
 //!   ([`Plugin::video_needs`]), its console commands and cvars, files read in place of the
@@ -21,12 +28,22 @@
 //! - the game UI ([`GameMenu`]): a main menu and pause menu of its own in place of GameUI's,
 //!   under GameUI's dialogs, running the game menu's commands;
 //! - sound: every sound the engine starts, which a plugin may play its own way in its place,
-//!   the listener of each frame, and a stream of its own the device mixes in.
+//!   the listener of each frame, and a stream of its own the device mixes in;
+//! - the program: command lines of a plugin's own ([`Program`]); what it hands its next copy
+//!   when a new one takes its place in a running game ([`Plugin::keep`]).
 
+mod draw;
+mod events;
+mod game;
 mod host;
 mod input;
+mod now;
+mod plugins;
+mod program;
 mod render;
+mod setup;
 mod sound;
+mod watch;
 
 use std::net::SocketAddrV4;
 
@@ -41,6 +58,10 @@ use gs_render::Renderer;
 use winit::event::WindowEvent;
 
 pub use cs_client::weapons::WeaponAction;
+pub use cs_plugin_file::settings::{Kind as SettingKind, Setting};
+pub use draw::{Color, Draw, Style};
+pub use events::{Bomb, Chat, Hit, Kill, News, PlayerChange, Round, Say, Won};
+pub use game::{Game, Message};
 pub use gs_gameui::plugin_panels::{
     PanelButton, PanelField, PanelSection, PausePanel, command as panel_command,
     same_shape as panels_same_shape,
@@ -48,11 +69,26 @@ pub use gs_gameui::plugin_panels::{
 pub use gs_render::{LayerDraw, Stage};
 pub use host::Host;
 pub use input::{ChatEdit, InputContext};
+pub use now::{Link, Now, Phase, Player, Seat, Team};
+pub use plugins::{Fallen, GameFiles, Loaded, Plugins};
+pub use program::{Program, ShotLayers, ShotRequest, ViewSpec, parse_fog};
 pub use render::{
-    Aim, Bleed, Claims, Detonation, Flash, Grenade, Impact, PlayerModel, RenderFrame, Scope, Smoke,
-    StudioProp, ViewModel, ViewMotion, WorldFlash,
+    Aim, Bleed, Claims, Detonation, Flash, Grenade, Happened, Impact, OverheadIcon, OverheadKind, PlayerModel, PlayerTint, RenderFrame, Scope, Shot, Smoke, Strike,
+    StudioProp, TintMaterial, ViewModel, ViewMotion, WorldFlash,
 };
-pub use sound::{PluginAudio, PluginSounds, SoundCue, SoundFrame, SoundFrom};
+pub use setup::Setup;
+pub use sound::{PluginAudio, PluginSounds, SoundCue, SoundFrame, SoundFrom, SoundOn};
+pub use watch::{Watch, complain, guard, note_panic, panic_text, take_complaints};
+
+/// What a plugin of the simple hooks needs.
+pub mod prelude {
+    pub use crate::draw::{BLACK, BLUE, Color, Draw, GREEN, RED, Style, WHITE, YELLOW};
+    pub use crate::events::{Bomb, Chat, Hit, Kill, PlayerChange, Round, Say, Won};
+    pub use crate::{Game, Link, Message, Phase, Player, Plugin, Setup, Team};
+}
+
+/// The build of the game: a plugin made for another does not load.
+pub const ABI: &str = env!("CSTRIKE_ABI");
 
 /// What a plugin needs of the video setup, asked before the device is made.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -89,8 +125,33 @@ pub struct HudInputs<'a> {
     pub team: i32,
     /// Whether the HUD has a live player in this entity slot.
     pub alive: &'a dyn Fn(usize) -> bool,
+    /// The fight with the player in this entity slot so far.
+    pub fight: &'a dyn Fn(usize) -> Fight,
     /// The players (entities) the plugins run ([`Plugin::own_players`]).
     pub ours: &'a [usize],
+}
+
+/// What the local player and another player did each other since the local player's last spawn
+/// ([`HudInputs::fight`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Fight {
+    /// What the local player did them: worked out, as the server does not tell it, from the
+    /// pains it let be heard of their hits.
+    pub given: Damage,
+    /// What they did the local player, as the server told it.
+    pub taken: Damage,
+    /// Their health as the server last told it: of a player the local player watches, or of
+    /// their killer once hit after it.
+    pub health: Option<i32>,
+}
+
+/// The damage one player did another: in all, what of it took health there was, and in how many
+/// hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Damage {
+    pub total: i32,
+    pub health: i32,
+    pub hits: u32,
 }
 
 /// The game's own connection as a host frame leaves it ([`Plugin::frame`]).
@@ -313,21 +374,31 @@ pub enum Takeover {
     /// The muzzle flashes of the world's models (the players' guns): the engine leaves out
     /// their sprites, and [`RenderFrame::flashes`] lists them.
     WorldFlashes,
-    /// Grenades' detonations and the bomb's: [`RenderFrame::detonations`] lists them (a
+    /// Grenades' detonations and the bomb's: [`Happened::detonations`] lists them (a
     /// flashbang's; an HE grenade's or the bomb's it took, [`Plugin::explosion`]).
     GrenadeExplosions,
     /// A flashbang's blinding of the view ([`RenderFrame::flash`]): the engine leaves out its
     /// white fade.
     ScreenFlash,
     /// The decals of the bullets' impacts on the world: the engine leaves out their decals,
-    /// and [`RenderFrame::impacts`] lists the impacts.
+    /// and [`Happened::impacts`] lists the impacts.
     ImpactDecals,
-    /// The smoke grenades' smokes: the engine makes no gas cloud of their detonations, and
-    /// [`RenderFrame::smokes`] lists them.
-    GrenadeSmokes,
+    /// What the bullets' impacts throw up: the engine leaves out their sparks, wall puffs and
+    /// particles, and [`Happened::strikes`] lists the impacts, the brush entities' and those
+    /// where a bullet comes out among them.
+    ImpactEffects,
+    /// The bullets' tracers, which the engine has none of: [`Happened::shots`] lists the
+    /// shots.
+    Tracers,
+    /// The electric sparks of the map's (`TE_SPARKS`) and the models' (events 5002): the engine
+    /// leaves out its own, and [`Happened::sparks`] lists where they fly.
+    Sparks,
+    /// The icons over the players talking and speaking on the radio: the engine leaves out its
+    /// sprites, and [`RenderFrame::icons`] lists them.
+    OverheadIcons,
     /// The blood of hits: the engine draws none of its blood sprites and streams, nor, while
     /// the plugin places the world's decals ([`Takeover::ImpactDecals`]), the blood decals;
-    /// [`RenderFrame::bleeds`] lists the hits.
+    /// [`Happened::bleeds`] lists the hits.
     Blood,
     /// Something of the player the view looks out of (their legs, their shadow), whom the
     /// engine does not draw: the engine poses their model and the gun in their hands all the
@@ -335,10 +406,66 @@ pub enum Takeover {
     UnseenBody,
 }
 
-/// An extension built into the game. Every hook defaults to leaving the original as it is.
+/// An extension of the game. Every hook defaults to leaving the original as it is.
 pub trait Plugin {
-    /// Its name, for the log.
-    fn name(&self) -> &'static str;
+    /// Its settings and console commands, asked once as it loads.
+    fn setup(&self, _my: &mut Setup) {}
+
+    /// It is in: the game starts, or it came into one that runs (`game.map` is the level then).
+    fn on_load(&mut self, _game: &Game) {}
+
+    /// Each host frame, once all that happened in it was told.
+    fn on_frame(&mut self, _game: &Game) {}
+
+    /// Draws over the HUD, each frame of a level while no menu is up.
+    fn on_draw(&mut self, _draw: &mut Draw) {}
+
+    /// Somebody died.
+    fn on_kill(&mut self, _game: &Game, _kill: &Kill) {}
+
+    /// The player hit somebody, or was hit.
+    fn on_hit(&mut self, _game: &Game, _hit: &Hit) {}
+
+    /// The round started, went live, ended.
+    fn on_round(&mut self, _game: &Game, _round: Round) {}
+
+    /// The bomb was dropped, planted, defused.
+    fn on_bomb(&mut self, _game: &Game, _bomb: Bomb) {}
+
+    /// The player took another weapon (`game.weapon`) in place of `was`.
+    fn on_weapon(&mut self, _game: &Game, _was: &str) {}
+
+    /// Player `number` came, went, changed sides or their name, or is alive again. One who left
+    /// is not there to be asked of any more.
+    fn on_player(&mut self, _game: &Game, _number: usize, _change: &PlayerChange) {}
+
+    /// The chat shows a new line.
+    fn on_chat(&mut self, _game: &Game, _chat: &Chat) {}
+
+    /// The player says something: whether it is sent, as this leaves it.
+    fn on_say(&mut self, _game: &Game, _say: &mut Say) -> bool {
+        true
+    }
+
+    /// The game went from the menu to a server, a map ended, a demo began: `game.link` is what
+    /// it is at now, `was` what it was at.
+    fn on_connection(&mut self, _game: &Game, _was: Link) {}
+
+    /// A demo starts or stops being recorded.
+    fn on_recording(&mut self, _game: &Game, _on: bool) {}
+
+    /// Its console command `name` ([`Setup::command`]) was run with `args`.
+    fn on_command(&mut self, _game: &Game, _name: &str, _args: &[String]) {}
+
+    /// Another plugin tells something ([`Game::send`]).
+    fn on_message(&mut self, _game: &Game, _message: &Message) {}
+
+    /// The player pressed or let go of a key, as `bind` names it (`w`, `F5`, `MOUSE1`), in the
+    /// game: no menu is up and nothing is being typed. Whether it is taken: the game does not
+    /// see it then.
+    fn on_key(&mut self, _game: &Game, _key: &str, _down: bool) -> bool {
+        false
+    }
 
     /// What it needs of the video setup.
     fn video_needs(&self) -> VideoNeeds {
@@ -349,8 +476,10 @@ pub trait Plugin {
     fn register(&self, _console: &mut Console) {}
 
     /// Files the engine reads in place of the game's (`(game path, bytes)`: a scheme, images),
-    /// asked once before the screen and the game UI are made.
-    fn game_files(&mut self, _fs: &FileSystem) -> Vec<(String, Vec<u8>)> {
+    /// asked once before the screen and the game UI are made, or when the plugin comes into a
+    /// running game: the UI's scheme and images are read again then, anything else when the
+    /// game next reads it (a level's with the next level).
+    fn game_files(&mut self, _fs: &FileSystem) -> GameFiles {
         Vec::new()
     }
 
@@ -376,17 +505,42 @@ pub trait Plugin {
     fn frame(&mut self, _host: &Host, _client: &ClientFrame) {}
 
     /// The world's images it draws its own way from now on, since the last call (once a host
-    /// frame).
-    fn world_images(&mut self, _cvars: &Cvars) -> Vec<WorldImage> {
+    /// frame); all of the level's once more when `again`: a plugin that draws the world came in
+    /// after they were given.
+    fn world_images(&mut self, _cvars: &Cvars, _again: bool) -> Vec<WorldImage> {
         Vec::new()
+    }
+
+    /// Whether it draws the level's world its own way, with the images it is told of
+    /// ([`Plugin::world_images_shown`]).
+    fn draws_world(&self) -> bool {
+        false
     }
 
     /// The world's images a plugin's [`Plugin::world_images`] gave this frame, which the game
     /// draws now: for one drawing the world its own way.
     fn world_images_shown(&mut self, _host: &Host, _images: &[WorldImage]) {}
 
-    /// The game quits (`Host_Shutdown`, after the client disconnected).
-    fn shutdown(&mut self) {}
+    /// The plugin's last word: the game quits (`Host_Shutdown`, after the client disconnected),
+    /// or takes the plugin out, for good or for its next copy. For what the game knows nothing
+    /// of: its threads, its connections, its files. All it has of the game (commands, cvars,
+    /// sounds, files read in place of the game's, what it draws) the game takes back itself.
+    fn on_unload(&mut self) {}
+
+    /// What its next copy goes on from ([`Plugin::restore`]), when a new one takes its place in
+    /// a running game: its own bytes, as the copies share no types.
+    fn keep(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// What the copy before it kept, once this one started.
+    fn restore(&mut self, _kept: &[u8]) {}
+
+    /// The program's command line, the first argument its name (`cs2-shot`): run here and now
+    /// when it is one of the plugin's own, in place of the game.
+    fn command_line(&mut self, _program: &dyn Program, _args: &[String]) -> Option<anyhow::Result<()>> {
+        None
+    }
 
     /// A console command, before the engine handles it — the player's that would go to the
     /// server too (`say`) — whether the plugin took it (it goes no further).
@@ -442,10 +596,23 @@ pub trait Plugin {
     /// Draws its HUD elements at `layer` among the original's, after [`Plugin::update_hud`].
     fn draw_hud(&mut self, _renderer: &mut Renderer, _screen: &mut Screen, _layer: HudLayer) {}
 
+    /// The players (1-based) whose voice the player muted (`true`) or let be heard again on the
+    /// HUD it draws, since the last call (once a frame, after the HUD): done as the original's
+    /// player list does it, and remembered in the same list.
+    fn voice_mutes(&mut self) -> Vec<(i32, bool)> {
+        Vec::new()
+    }
+
     /// The boxes (`x y w h`, screen pixels) of the HUD elements it draws in place of the
     /// original's that the original's text (the server's messages, the status bar) keeps clear
     /// of ([`HudEngine::text_boxes`]).
     fn hud_boxes(&self) -> Vec<[i32; 4]> {
+        Vec::new()
+    }
+
+    /// The boxes of those it shows for a few seconds, to be read, that the original's text
+    /// steps aside of meanwhile ([`HudEngine::passing_boxes`]).
+    fn passing_hud_boxes(&self) -> Vec<[i32; 4]> {
         Vec::new()
     }
 
@@ -492,8 +659,7 @@ pub trait Plugin {
     }
 
     /// The yaw the local player's own command `own` (none taken over: [`Plugin::drive`]) goes
-    /// out with in place of their view's (a strafe helper's: the view stays theirs); none
-    /// leaves it.
+    /// out with in place of their view's (the view stays theirs); none leaves it.
     fn steer(&mut self, _host: &Host, _player: &DriveIn, _own: &DriveCommand) -> Option<f32> {
         None
     }
@@ -502,15 +668,15 @@ pub trait Plugin {
     /// unless fields are explicitly changed. Called for every plugin when no `drive` took over.
     fn adjust_move(&mut self, _host: &Host, _player: &DriveIn, _own: &mut DriveCommand) {}
 
-    /// How many user commands the client holds back before sending them in one packet (a
-    /// `fakelag`): `0` sends them as `cl_cmdrate` and the channel's rate allow. The client
-    /// holds back at most what one `clc_move` carries.
+    /// How many user commands the client holds back before sending them in one packet: `0` sends
+    /// them as `cl_cmdrate` and the channel's rate allow. The client holds back at most what one
+    /// `clc_move` carries.
     fn choke(&mut self, _cvars: &Cvars) -> u32 {
         0
     }
 
-    /// Whether this plugin explicitly sends zero-duration user commands (an `airstuck`).
-    /// Ordinary zeroes produced by high frame rates remain unsent.
+    /// Whether this plugin explicitly sends zero-duration user commands. Ordinary zeroes produced
+    /// by high frame rates remain unsent.
     fn zero_msec(&mut self, _cvars: &Cvars) -> bool {
         false
     }
@@ -585,10 +751,16 @@ pub trait Plugin {
 
     /// It draws the explosion `d` (an HE grenade's, the bomb's) its own way (asked of a plugin
     /// that takes [`Takeover::GrenadeExplosions`]): the engine leaves out its explosion
-    /// sprites, their lights and particles, its smoke puffs and its scorch (their sounds and
-    /// the screen's shake stay).
+    /// sprites and particles, its smoke puffs and its scorch (their dynamic lights, their sounds
+    /// and the screen's shake stay).
     fn explosion(&self, _d: &Detonation) -> bool {
         false
+    }
+
+    /// How far from the eye it shows what the bullets' impacts throw up (asked of a plugin that
+    /// takes [`Takeover::ImpactEffects`]): the engine's own stay beyond.
+    fn impact_reach(&self) -> f32 {
+        f32::INFINITY
     }
 
     /// The frame about to be drawn: what the plugin draws its own way it takes (the engine
@@ -621,343 +793,5 @@ pub trait Plugin {
     /// Its sounds, asked once the audio device is open, for the device's `rate`.
     fn sounds(&mut self, _rate: u32) -> Option<PluginAudio> {
         None
-    }
-}
-
-/// The plugins built into the game, each hook asked of them in order.
-#[derive(Default)]
-pub struct Plugins(Vec<Box<dyn Plugin>>);
-
-impl Plugins {
-    pub fn new(plugins: Vec<Box<dyn Plugin>>) -> Plugins {
-        for p in &plugins {
-            log::info!("plugin: {}", p.name());
-        }
-        Plugins(plugins)
-    }
-
-    /// What the plugins need of the video setup, together.
-    pub fn video_needs(&self) -> VideoNeeds {
-        let mut all = VideoNeeds::default();
-        for needs in self.0.iter().map(|p| p.video_needs()) {
-            all.unsupported.extend(needs.unsupported);
-            all.preferred.extend(needs.preferred);
-            all.linear_blending |= needs.linear_blending;
-            all.own_multisampling |= needs.own_multisampling;
-        }
-        all.preferred.retain(|b| !all.unsupported.contains(b));
-        all
-    }
-
-    pub fn register(&self, console: &mut Console) {
-        for p in &self.0 {
-            p.register(console);
-        }
-    }
-
-    /// Every plugin's files, a later plugin's over an earlier's.
-    pub fn game_files(&mut self, fs: &FileSystem) -> Vec<(String, Vec<u8>)> {
-        self.0.iter_mut().flat_map(|p| p.game_files(fs)).collect()
-    }
-
-    pub fn fonts(&mut self) -> Vec<Vec<u8>> {
-        self.0.iter_mut().flat_map(|p| p.fonts()).collect()
-    }
-
-    /// The first plugin's skin for the game UI.
-    pub fn vgui_skin(&mut self) -> Option<Box<dyn gs_vgui::skin::Skin>> {
-        self.0.iter_mut().find_map(|p| p.vgui_skin())
-    }
-
-    pub fn start(&mut self, host: &Host, renderer: &Renderer) {
-        for p in &mut self.0 {
-            p.start(host, renderer);
-        }
-    }
-
-    pub fn level(&mut self, host: &Host, map: &MapAssets, renderer: &Renderer) {
-        for p in &mut self.0 {
-            p.level(host, map, renderer);
-        }
-    }
-
-    pub fn frame(&mut self, host: &Host, client: &ClientFrame) {
-        for p in &mut self.0 {
-            p.frame(host, client);
-        }
-    }
-
-    /// Every plugin's [`Plugin::world_images`], a later plugin's after an earlier's.
-    pub fn world_images(&mut self, cvars: &Cvars) -> Vec<WorldImage> {
-        self.0.iter_mut().flat_map(|p| p.world_images(cvars)).collect()
-    }
-
-    pub fn world_images_shown(&mut self, host: &Host, images: &[WorldImage]) {
-        for p in &mut self.0 {
-            p.world_images_shown(host, images);
-        }
-    }
-
-    pub fn shutdown(&mut self) {
-        for p in &mut self.0 {
-            p.shutdown();
-        }
-    }
-
-    /// Whether a plugin took the command.
-    pub fn command(&mut self, args: &Args) -> bool {
-        self.0.iter_mut().any(|p| p.command(args))
-    }
-
-    pub fn replaces(&self, element: HudElement) -> bool {
-        self.0.iter().any(|p| p.replaces(element))
-    }
-
-    pub fn suppresses(&self, element: HudElement) -> bool {
-        self.0.iter().any(|p| p.suppresses(element))
-    }
-
-    pub fn motd_page_rect(&self) -> Option<(i32, i32, i32, i32)> {
-        self.0.iter().find_map(|p| p.motd_page_rect())
-    }
-
-    pub fn user_message(&mut self, hud: &Hud, eng: &dyn HudEngine, name: &str, data: &[u8]) {
-        for p in &mut self.0 {
-            p.user_message(hud, eng, name, data);
-        }
-    }
-
-    pub fn chat_line(&mut self, print: &ChatPrint) {
-        for p in &mut self.0 {
-            p.chat_line(print);
-        }
-    }
-
-    /// The server's text as the plugins leave it, each given what those before it left.
-    pub fn server_text(&mut self, cvars: &Cvars, text: String, entered: Option<f32>) -> String {
-        self.0.iter_mut().fold(text, |text, p| {
-            p.server_text(cvars, &text, entered).unwrap_or(text)
-        })
-    }
-
-    /// The input goes to the plugin that replaces `element`; what its menu does.
-    pub fn menu_input(
-        &mut self,
-        host: &Host,
-        element: HudElement,
-        input: &MenuInput,
-    ) -> MenuAction {
-        self.0
-            .iter_mut()
-            .find(|p| p.replaces(element))
-            .map_or(MenuAction::Stay, |p| p.menu_input(host, element, input))
-    }
-
-    pub fn update_hud(&mut self, host: &Host, hud: &Hud, eng: &dyn HudEngine, inputs: &HudInputs) {
-        for p in &mut self.0 {
-            p.update_hud(host, hud, eng, inputs);
-        }
-    }
-
-    pub fn draw_hud(&mut self, renderer: &mut Renderer, screen: &mut Screen, layer: HudLayer) {
-        for p in &mut self.0 {
-            p.draw_hud(renderer, screen, layer);
-        }
-    }
-
-    /// The plugins' HUD boxes ([`Plugin::hud_boxes`]), which the original's text keeps clear of.
-    pub fn hud_boxes(&self) -> Vec<[i32; 4]> {
-        self.0.iter().flat_map(|p| p.hud_boxes()).collect()
-    }
-
-    /// The first plugin showing a game menu, with the plugins' panels: whether one does.
-    pub fn game_menu(&mut self, host: &Host, menu: &mut GameMenu<'_>) -> bool {
-        menu.panels = self
-            .0
-            .iter_mut()
-            .flat_map(|p| p.pause_panels(host.cvars))
-            .collect();
-        self.0.iter_mut().any(|p| p.game_menu(host, menu))
-    }
-
-    pub fn draw_game_menu(&mut self, renderer: &mut Renderer, screen: &mut Screen) {
-        for p in &mut self.0 {
-            p.draw_game_menu(renderer, screen);
-        }
-    }
-
-    pub fn draw_crosshair(&mut self, renderer: &mut Renderer, screen: &mut Screen, cvars: &Cvars) {
-        if let Some(p) = self
-            .0
-            .iter_mut()
-            .find(|p| p.replaces(HudElement::Crosshair))
-        {
-            p.draw_crosshair(renderer, screen, cvars);
-        }
-    }
-
-    /// Whether a plugin drew the net graph (the first that does).
-    pub fn net_graph(&mut self, view: &NetGraphView, cvars: &Cvars, screen: &mut Screen) -> bool {
-        self.0.iter_mut().any(|p| p.net_graph(view, cvars, screen))
-    }
-
-    /// The punch the view shows: the engine's through every plugin's [`Plugin::view_punch`].
-    pub fn view_punch(&mut self, cvars: &Cvars, punch: [f32; 3], frametime: f32) -> [f32; 3] {
-        self.0
-            .iter_mut()
-            .fold(punch, |p, plugin| plugin.view_punch(cvars, p, frametime))
-    }
-
-    /// The first plugin's stand-in for the view model, and which plugin it is.
-    pub fn view_model_stand_in(&self, path: &str, weapon: Option<i32>) -> Option<(usize, String)> {
-        self.0
-            .iter()
-            .enumerate()
-            .find_map(|(k, p)| p.view_model_stand_in(path, weapon).map(|model| (k, model)))
-    }
-
-    /// A plugin does `what` its own way.
-    pub fn takes(&self, what: Takeover) -> bool {
-        self.0.iter().any(|p| p.takes(what))
-    }
-
-    /// The plugin standing in for the view model at `path` does `what` of it its own way
-    /// ([`Takeover::ViewModelFlashes`], [`Takeover::ViewModelShells`]).
-    pub fn view_model_takes(&self, path: &str, weapon: Option<i32>, what: Takeover) -> bool {
-        self.view_model_stand_in(path, weapon)
-            .and_then(|(k, _)| self.0.get(k))
-            .is_some_and(|p| p.takes(what))
-    }
-
-    /// A plugin draws the explosion `d` (an HE grenade's, the bomb's).
-    pub fn explosion(&self, d: &Detonation) -> bool {
-        self.0
-            .iter()
-            .any(|p| p.takes(Takeover::GrenadeExplosions) && p.explosion(d))
-    }
-
-    /// The scene behind the main menu, of the first plugin that draws one.
-    pub fn menu_scene(&mut self, host: &Host, size: (u32, u32)) -> Option<MenuScene> {
-        self.0.iter_mut().find_map(|p| p.menu_scene(host, size))
-    }
-
-    /// The frame to every plugin in turn.
-    pub fn render(&mut self, host: &Host, frame: &mut RenderFrame) {
-        for (k, p) in self.0.iter_mut().enumerate() {
-            frame.plugin = k;
-            p.render(host, frame);
-        }
-    }
-
-    pub fn overlay(&mut self, host: &Host, target: &wgpu::TextureView, size: (u32, u32)) {
-        for p in &mut self.0 {
-            p.overlay(host, target, size);
-        }
-    }
-
-    /// Whether a plugin took the event.
-    pub fn input(&mut self, host: &Host, event: &WindowEvent, cx: &mut InputContext) -> bool {
-        self.0.iter_mut().any(|p| p.input(host, event, cx))
-    }
-
-    pub fn own_players(&self) -> Vec<usize> {
-        self.0.iter().flat_map(|p| p.own_players()).collect()
-    }
-
-    /// The first plugin's place to draw player `entity` at ([`Plugin::shown_at`]).
-    pub fn shown_at(&self, entity: usize) -> Option<[f32; 3]> {
-        self.0.iter().find_map(|p| p.shown_at(entity))
-    }
-
-    /// Custom resources supplied by all plugins for this connection frame.
-    pub fn custom_resources(&mut self) -> Vec<(Resource, Vec<u8>)> {
-        self.0
-            .iter_mut()
-            .flat_map(|p| p.custom_resources())
-            .collect()
-    }
-
-    /// The first plugin's taking over the local player's command ([`Plugin::drive`]).
-    pub fn drive(&mut self, host: &Host, player: &DriveIn) -> Option<Drive> {
-        self.0.iter_mut().find_map(|p| p.drive(host, player))
-    }
-
-    /// Every plugin's adjustment to the local player's own command ([`Plugin::adjust_move`]).
-    pub fn adjust_move(&mut self, host: &Host, player: &DriveIn, own: &mut DriveCommand) {
-        for p in &mut self.0 {
-            p.adjust_move(host, player, own);
-        }
-    }
-
-    /// The first plugin's yaw for the local player's own command ([`Plugin::steer`]).
-    pub fn steer(&mut self, host: &Host, player: &DriveIn, own: &DriveCommand) -> Option<f32> {
-        self.0.iter_mut().find_map(|p| p.steer(host, player, own))
-    }
-
-    /// The commands the client holds back before sending: the most any plugin asks for
-    /// ([`Plugin::choke`]).
-    pub fn choke(&mut self, cvars: &Cvars) -> u32 {
-        self.0.iter_mut().map(|p| p.choke(cvars)).max().unwrap_or(0)
-    }
-
-    /// The client's authenticator wrapped by each plugin in turn ([`Plugin::wrap_authenticator`]).
-    pub fn wrap_authenticator(&mut self, inner: Box<dyn gs_client::auth::Authenticator>) -> Box<dyn gs_client::auth::Authenticator> {
-        self.0.iter_mut().fold(inner, |auth, p| p.wrap_authenticator(auth))
-    }
-
-    /// Whether any plugin explicitly sends zero-duration commands ([`Plugin::zero_msec`]).
-    pub fn zero_msec(&mut self, cvars: &Cvars) -> bool {
-        self.0.iter_mut().any(|p| p.zero_msec(cvars))
-    }
-
-    /// The first plugin override for the next packet's new-command count.
-    pub fn move_new_commands(&mut self, cvars: &Cvars) -> Option<usize> {
-        self.0.iter_mut().find_map(|p| p.move_new_commands(cvars))
-    }
-
-    /// The first plugin's target for the next movement command's sequence.
-    pub fn move_sequence(&mut self, next_sequence: u32, buttons: u16) -> Option<u32> {
-        self.0.iter_mut().find_map(|p| p.move_sequence(next_sequence, buttons))
-    }
-
-    pub fn move_sent(&mut self) {
-        for p in &mut self.0 {
-            p.move_sent();
-        }
-    }
-
-    /// The first plugin's fake latency for the next movement packet.
-    pub fn move_ack_latency(&mut self) -> Option<f64> {
-        self.0.iter_mut().find_map(|p| p.move_ack_latency())
-    }
-
-    pub fn pause(&mut self, paused: bool) {
-        for p in &mut self.0 {
-            p.pause(paused);
-        }
-    }
-
-    pub fn voice_data(&mut self, sender: usize, data: &[u8]) {
-        for p in &mut self.0 {
-            p.voice_data(sender, data);
-        }
-    }
-
-    /// The first plugin's voice this move ([`Plugin::voice_out`]).
-    pub fn voice_out(&mut self, out: &mut [u8]) -> usize {
-        self.0
-            .iter_mut()
-            .map(|p| p.voice_out(out))
-            .find(|&n| n > 0)
-            .unwrap_or(0)
-    }
-
-    pub fn wants_cursor(&self, chat_open: bool) -> bool {
-        self.0.iter().any(|p| p.wants_cursor(chat_open))
-    }
-
-    /// Every plugin's sounds for a device at `rate`.
-    pub fn sounds(&mut self, rate: u32) -> Vec<PluginAudio> {
-        self.0.iter_mut().filter_map(|p| p.sounds(rate)).collect()
     }
 }

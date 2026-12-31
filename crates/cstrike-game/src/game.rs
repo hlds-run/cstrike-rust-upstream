@@ -4,7 +4,6 @@
 //! the console (type commands, read output). Click captures the mouse, Esc releases it (or
 //! quits when released), F12 takes a screenshot.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +29,7 @@ use gs_console::stufftext::StuffPolicy;
 use gs_pmove::PmSound;
 use gs_protocol::ServerMessage;
 use gs_render::lightmap::animate_styles;
-use gs_render::studio::{GlowShell, LightTarget, StudioDraw, StudioHandle, StudioLight, StudioVertex, select_local_lights};
+use gs_render::studio::{GlowShell, LightTarget, StudioDraw, StudioLight, StudioVertex, select_local_lights};
 use gs_render::{BrushInstance, EffectBatch, EffectBlend, Gpu, RenderMode, Renderer, Scene, SpriteDraw, SpriteHandle, TextureMode, View, capture};
 use gs_sound::Listener;
 use gs_sound::voice::VoiceCodec;
@@ -46,19 +45,28 @@ use crate::audio::{Audio, SoundRequest, VoiceSendHost};
 use crate::console::{self, Host, UiOp};
 use crate::gameui_host;
 use crate::hud_host::{self, HudHost};
-use crate::effects::{self, ClientEnv, ParticleHost, PendingSprite, Registry};
+use crate::effects::{self, LevelModels, ParticleHost, PendingSprite};
 use crate::event_host::EventHost;
+use crate::output::Output;
+use crate::loader::Loader;
 use crate::shot::{save_bmp, save_png};
 use crate::notify;
 use crate::scr;
 use crate::spectate::{SpecView, ViewHost};
 
 mod blood;
+mod clock;
 mod events;
+mod flash;
 mod frame;
 mod hud;
 mod input;
+mod models;
+mod moment;
+mod plugins;
 mod scene;
+mod script;
+mod shown;
 
 /// `FL_ONGROUND`.
 const FL_ONGROUND: i32 = 1 << 9;
@@ -105,8 +113,9 @@ pub struct GameOptions {
     pub steam_auth: bool,
     /// No visible window: frames render into an offscreen texture (automated runs).
     pub hidden: bool,
-    /// Makes the plugins the executable builds in ([`crate::run`]).
-    pub plugins: fn() -> cs_plugin::Plugins,
+    /// `--dev-plugins`: plugins are being written, and where they are built
+    /// ([`crate::loader`]).
+    pub dev_plugins: Option<Option<PathBuf>>,
 }
 
 /// A scripted mouse action (`--click`).
@@ -138,32 +147,13 @@ struct Game {
 }
 
 struct Running {
-    window: Arc<Window>,
-    /// A transparent cursor: `SDL_ShowCursor(0)` while the grab still lets it move.
-    blank_cursor: Option<CustomCursor>,
-    /// The grab is SDL's relative mode (`m_rawinput != 0` when it was taken).
-    relative_grab: bool,
-    /// Windowless run: the window stays invisible and frames go to `offscreen`, with the
-    /// frames handed to the GPU and those it has finished (no swap chain holds the CPU back).
-    hidden: bool,
-    offscreen: Option<wgpu::Texture>,
-    offscreen_frames: (u64, std::sync::Arc<std::sync::atomic::AtomicU64>),
-    /// The engine run's video modes (IGameUIFuncs) and windowed flag.
-    video: crate::video::Video,
-    /// `vid.width × vid.height`: what the engine, the HUD and VGUI draw at (the mode).
-    vid: (u32, u32),
-    /// Fullscreen with the window larger than the mode: the mode-sized FBO, its presenter,
-    /// `-stretchaspect` (stretched rather than letterboxed, as `vid_stretch` makes it too) and
-    /// the letterbox scale factors the cursor mapping reads.
-    fbo: Option<(wgpu::Texture, gs_render::present::Present)>,
-    stretch_aspect: bool,
-    letterbox_scale: (f32, f32),
-    surface: wgpu::Surface<'static>,
-    gpu: Gpu,
-    config: wgpu::SurfaceConfiguration,
+    /// The window and what frames are drawn into.
+    output: Output,
     renderer: Renderer,
-    /// The plugins the executable builds in ([`GameOptions::plugins`]).
+    /// The plugins that run, their files, and what the game keeps for them.
     plugins: cs_plugin::Plugins,
+    loader: Loader,
+    plugged: plugins::Plugged,
     /// Console text the plugins queued ([`cs_plugin::Host::command`]), run before the console.
     plugin_commands: std::cell::RefCell<Vec<String>>,
     /// The persona and the players' avatars (`None` without Steam).
@@ -173,18 +163,11 @@ struct Running {
     map: Option<MapAssets>,
     /// `cl.viewangles`.
     angles: Vec3,
-    /// The OS cursor is hidden and grabbed: the window is active and no popup takes mouse input.
-    grabbed: bool,
-    /// client.dll `m_bRawInput` and the realtime it was last re-read from `m_rawinput`.
-    raw_input: bool,
-    raw_input_checked: f64,
-    /// Window cursor position in pixels.
-    cursor: (i32, i32),
+    /// The OS cursor and the window's hold on it.
+    mouse: input::Mouse,
     console: Console,
     /// The client DLL's input (`kbutton_t`s, mouse accumulation).
     input: Input,
-    /// client.dll's Windows mouse parameters (the acceleration `IN_ActivateMouse` forces).
-    mouse_parms: crate::mouse_parms::MouseParms,
     /// The client DLL's HUD and the engine 2D screen it draws on.
     hud: Hud,
     screen: gs_draw::Screen,
@@ -200,9 +183,8 @@ struct Running {
     replay: Option<(RefParamsRaw, i32)>,
     /// `startmovie`.
     movie: Option<console::Movie>,
-    /// `realtime` / `oldrealtime` (`Host_FilterTime`).
-    realtime: f64,
-    oldrealtime: f64,
+    /// The engine's clock and its frame limiter.
+    clock: clock::Clock,
     /// When (`realtime`) the client entered the level's game; `None` while it connects or
     /// loads one.
     entered: Option<f64>,
@@ -223,92 +205,47 @@ struct Running {
     engine: crate::engine_cmds::EngineState,
     /// Lines typed into the terminal.
     terminal: std::sync::mpsc::Receiver<String>,
-    start: Instant,
-    /// `CEngine::Frame`'s previous `Sys_FloatTime` (every loop iteration, frame or not).
-    last_loop: Instant,
-    /// `host_speeds`' end stamp of the previous host frame.
-    speeds_prev_end: Instant,
-    /// `host_profile`'s call count and summed seconds since its last print.
-    profile: (u32, f64),
     /// `CGame::IsActiveApp`: the window is shown and focused (an offscreen run counts as
     /// active). An inactive app waits up to 20 ms for input before each loop iteration.
     active_app: bool,
     /// The keyboard focus is in the MOTD page, a child of the window: no app switch for
     /// `CGame::AppActivate` (chromehtml renders offscreen, so the original's focus never moves).
     page_focus: bool,
-    /// `GL_BeginRendering`'s last applied `(int)gl_vsync`.
-    swap_interval: i32,
-    /// `gl_lowlatency`'s post-swap sleep (ms, never reset) and the end of the last swap (ms on
-    /// the engine clock).
-    throttle_ms: f64,
-    last_swap_end_ms: f64,
-    /// `gl_texturemode` and `r_prefertexturefiltering` as their change hooks last saw them.
-    applied_texture_mode: String,
-    applied_prefer_filtering: f32,
-    frametime: f64,
-    in_game_since: Option<f64>,
-    shots: Vec<(f64, PathBuf)>,
-    launch_shots: Vec<(f64, PathBuf)>,
+    /// The texture filters as last applied.
+    filtering: frame::Filtering,
+    /// The harness's scripted input.
+    script: script::Script,
     /// Screenshots to take from the next drawn frame.
     pending_shots: Vec<PathBuf>,
-    quit_after: Option<f64>,
-    commands: Vec<String>,
-    next_command_at: f64,
-    /// Scripted `+command`s: command, start, end, and how far each got (0 idle, 1 down, 2 up).
-    holds: Vec<(&'static str, f64, f64, u8)>,
-    looks: Vec<(f64, f32, f32)>,
-    keys: Vec<(f64, u8)>,
-    typed: Vec<(f64, char)>,
-    clicks: Vec<(f64, i32, i32, ScriptedMouse)>,
-    /// The overview's map sprite (`m_MapSprite`), uploaded as 128×128 tiles.
-    overview_sprite: Option<SpriteHandle>,
-    /// The white texel the plugins' plain triangles are drawn with (a level's sprite).
-    plugin_white: Option<SpriteHandle>,
-    /// Seconds since entering the game (scripted input clock).
-    in_game_time: Option<f64>,
     studio: StudioRenderer,
     view_state: ViewState,
-    /// Uploaded studio models by `Arc` identity (the `Arc` is kept so the address stays unique).
-    studio_handles: HashMap<usize, (Arc<StudioModel>, StudioHandle)>,
-    /// Loaded models (`mod_known`) and the precache table.
-    registry: Registry,
+    /// The level's models as they are drawn.
+    models: LevelModels,
     /// Temp entities, particles, beams and effect lights.
     effects: Effects,
-    /// PVS of the last rendered view leaf.
-    pvs: Vec<u8>,
-    /// `StudioSetShadowSprite` from the `ShadowIdx` user message (a model index).
-    shadow_sprite: i32,
     /// The CS client DLL's event state (`ev_cs`).
     client_events: ClientEvents,
-    /// The bullets' impacts on the world since the last frame drawn, and whether the decals
-    /// were all removed since, for a plugin placing their decals ([`cs_plugin::Takeover::ImpactDecals`]).
-    impacts: Vec<cs_plugin::Impact>,
-    decals_removed: bool,
-    /// The smoke grenades' detonations since the last frame drawn, for a plugin drawing their
-    /// smokes ([`cs_plugin::Takeover::GrenadeSmokes`]).
-    smokes: Vec<cs_plugin::Smoke>,
-    /// The grenades' detonations since the last frame drawn, for a plugin drawing them
-    /// ([`cs_plugin::Takeover::GrenadeExplosions`]), and the HE grenades' of late (where, when),
-    /// whose smoke puffs the engine then leaves out.
-    detonations: Vec<cs_plugin::Detonation>,
+    /// What happened this host frame for the plugins to show their own way: theirs in the same
+    /// host frame, or dropped with it when it is not drawn.
+    happened: cs_plugin::Happened,
+    /// The explosions of late, for what comes of each after it (its smoke puff, its showers of
+    /// sparks) where a plugin draws them ([`cs_plugin::Takeover::GrenadeExplosions`]).
     exploded: Vec<events::Exploded>,
-    /// For a plugin showing the blood ([`cs_plugin::Takeover::Blood`], [`blood`]): the bullets
-    /// fired of late, the hits waiting for theirs, the head's stream heard last (where, when),
-    /// and the hits since the last frame drawn.
-    bullets: Vec<blood::Shot>,
-    bleeding: Vec<blood::Bleeding>,
-    head_stream: Option<([f32; 3], f64)>,
-    bleeds: Vec<cs_plugin::Bleed>,
+    /// The flashbangs of late, for one that blinds unheard ([`flash`]).
+    flashes: flash::Flashes,
+    /// The hits of late, for a plugin showing the blood ([`cs_plugin::Takeover::Blood`]).
+    wounds: blood::Wounds,
+    /// What the local player and each other player did each other, for a plugin's HUD
+    /// ([`cs_plugin::HudInputs::fight`]).
+    fights: crate::fights::Fights,
+    /// What the plugins' simple hooks are told of.
+    news: cs_plugin::News,
     /// The sound system; `None` without an output device.
     audio: Option<Audio>,
     /// The client DLL's weapon prediction (`HUD_PostRunCmd`).
     weapons: ClientWeapons,
-    /// The view model animations seen started ([`gs_client::Level::weapon_anim_serial`]).
-    weapon_anims_seen: u32,
-    /// The view model animation started last that no plugin's view model was told of yet (the
-    /// view model is not drawn while zoomed in): what the weapon code named it, its sequence,
-    /// and when it started.
-    weapon_action: Option<(Option<cs_client::weapons::WeaponAction>, i32, f64)>,
+    /// The view model's animations, for a plugin's own view model.
+    weapon_anim: models::WeaponAnim,
     /// `v_angles`: the angles of the last rendered view.
     last_view_angles: [f32; 3],
     /// What frames that made no user command pressed (a plugin's run).
@@ -429,11 +366,14 @@ impl Game {
         let surface = instance.create_surface(window.clone()).context("creating surface")?;
         // The backend chosen in the video options (`_setrenderer`); OpenGL first otherwise. A
         // plugin that cannot draw on the chosen one names the ones to try instead.
-        let mut plugins = (self.opts.plugins)();
+        let mut loader = Loader::new(self.opts.dev_plugins.clone());
+        let mut plugins = loader.load_all();
         // The plugins' files read in place of the game's, and their fonts, before anything
         // loads them.
-        for (path, data) in plugins.game_files(&self.fs) {
-            self.fs.put_overlay(&path, data);
+        for (copy, files) in plugins.game_files(&self.fs) {
+            for (path, data) in files {
+                self.fs.put_overlay(copy, &path, data);
+            }
         }
         let plugin_fonts = plugins.fonts();
         let needs = plugins.video_needs();
@@ -443,6 +383,11 @@ impl Game {
             _ => needs.preferred.clone(),
         };
         let gpu = pollster::block_on(Gpu::new(instance, Some(&surface), &preferred))?;
+        // A wrong call may be a plugin's, which the game goes on without; anything else ends it.
+        gpu.device.on_uncaptured_error(Arc::new(|e: wgpu::Error| match e {
+            wgpu::Error::Validation { description, .. } => cs_plugin::complain(description),
+            e => crate::crash::stop(&format!("The GPU failed: {e}")),
+        }));
         let renderers = if self.opts.hidden { Vec::new() } else { pollster::block_on(gpu.available_backends(&surface)) };
         // vid: the mode size the engine and VGUI draw at; the surface is the window.
         let vid = (width, height);
@@ -487,10 +432,7 @@ impl Game {
             window.set_visible(true);
             black();
         }
-        let offscreen = self.opts.hidden.then(|| frame_texture(&gpu.device, vid, (config.format, &config.view_formats), "offscreen frame", wgpu::TextureUsages::RENDER_ATTACHMENT));
-        // The FBO path whenever the fullscreen window is not the mode's size.
-        let fbo = (fullscreen && (config.width, config.height) != vid).then(|| new_fbo(&gpu.device, vid, (config.format, &config.view_formats)));
-        let stretch_aspect = crate::cmdline::check_parm("-stretchaspect");
+        let mut output = Output::new(window, (surface, gpu, config), video, vid, fullscreen, self.opts.hidden);
         // 4× MSAA windowed (always) and in the fullscreen FBO unless -nomsaa; none in the
         // exclusive -nofbo mode (engine-video.md §5.3.9). Not in the original: none under a
         // plugin that multisamples and resolves the view itself (an inset view, which the engine
@@ -502,7 +444,7 @@ impl Game {
         } else {
             1
         };
-        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, config.format, samples);
+        let mut renderer = Renderer::new(&output.gpu.device, &output.gpu.queue, output.config.format, samples);
         renderer.set_linear_blending(linear);
         renderer.set_decal_wad(load_decal_wad(&self.fs)?);
         // SCR_Init: the PAUSED plaque.
@@ -512,7 +454,7 @@ impl Game {
         // Steam only with --steam_auth (a Steam failure then ends startup): its ticket, voice,
         // the server browser's matchmaking, the persona and the avatars. Without it the game
         // does not touch Steam (a requested deviation: hl.exe always runs under Steam) — the LAN
-        // ticket, the vendored voice codecs, the community masters and the configured name.
+        // ticket, our own voice codec, the community masters and the configured name.
         let steam = if self.opts.steam_auth {
             Some(gs_steam::SteamClient::init().map_err(|e| anyhow!("Steam authentication: {e}"))?)
         } else {
@@ -523,16 +465,11 @@ impl Game {
             None => Box::new(LanAuthenticator),
         };
         // hl.exe never runs without Steam. Without a Steam client here, Steam's voice wire format
-        // is spoken by the vendored codecs instead (docs/deviations.md).
-        let voice_codec: Option<Box<dyn VoiceCodec>> = match steam.as_ref() {
-            Some(s) => Some(Box::new(s.voice())),
-            None => match gs_voicecodec::SteamFormatVoice::new() {
-                Ok(v) => Some(Box::new(v)),
-                Err(e) => {
-                    log::warn!("voice: {e}");
-                    None
-                }
-            },
+        // is spoken by our own codec instead (docs/deviations.md), which reads the others' either
+        // way.
+        let voice_codec: Box<dyn VoiceCodec> = match steam.as_ref() {
+            Some(s) => Box::new(gs_voicecodec::HeardHere::new(s.voice())),
+            None => Box::new(gs_voicecodec::SteamFormatVoice::default()),
         };
         // Host_Init: HPAK_CheckIntegrity("custom").
         gs_client::hpak::Hpak::check_integrity(&self.fs);
@@ -540,32 +477,34 @@ impl Game {
         let demo_player = crate::demoplayer::load(&self.fs, crate::cmdline::check_parm("-demoedit"));
         let mut client_config = ClientConfig::new(&self.opts.name);
         client_config.multicast_loop = crate::cmdline::check_parm("-loopback");
-        let auth = plugins.wrap_authenticator(auth);
-        let mut client = Client::new(self.fs.clone(), client_config, auth)?;
+        let auth = plugins::OwnAuth::new(auth);
+        let mut client = Client::new(self.fs.clone(), client_config, auth.wrapped(&mut plugins))?;
         client.demo_player = Some(demo_player.clone());
         let mut console = console::new_console();
+        // The plugins' window, and one plugin's `on`, `off` or `reload`: the player's alone.
+        console.register_command("plugins", gs_console::cmd_flags::PRIVILEGED | gs_console::cmd_flags::HIDDEN);
         plugins.register(&mut console);
+        for (id, copy) in plugins.copies() {
+            console.give_back(copy, &loader.settings(id, &self.fs));
+        }
         // Con_Init: `-condebug` turns the log on; FS_RemoveFile("qconsole.log") clears the mod
         // directory's copy (not the working directory's file that is appended to).
         notify::set_condebug(crate::cmdline::check_parm("-condebug"));
         self.fs.remove("qconsole.log", Some(gs_fs::PathId::GameConfig));
         crate::demoplayer::drain_log(&demo_player.borrow().sys, console.cvars.value("developer") != 0.0);
         let mut screen = hud_host::new_screen(&self.fs);
-        screen.add_font_faces(&plugin_fonts);
+        for (copy, faces) in &plugin_fonts {
+            screen.add_font_faces(*copy, faces);
+        }
         screen.set_size(vid.0, vid.1);
         let titles = hud_host::load_titles(&self.fs);
-        let host = cs_plugin::Host {
-            window: &window,
-            device: &gpu.device,
-            queue: &gpu.queue,
-            format: config.format,
-            fs: &self.fs,
-            size: vid,
-            cvars: &console.cvars,
-            localize: &screen.localize,
-            commands: &plugin_commands,
-        };
-        plugins.start(&host, &renderer);
+        let news = cs_plugin::News::default();
+        {
+            let host = output.plugin_host(&self.fs, &console, &screen.localize, &plugin_commands);
+            plugins.start(&host, &renderer);
+            plugins.load(&host, &news.now);
+            loader.declare(plugins.settings());
+        }
         let mut hud = Hud::default();
         let (mut input, mut angles, mut quit) = (Input::default(), Vec3::ZERO, false);
         // The game window starts active: Sys_InitGame's IN_ActivateMouse.
@@ -574,7 +513,7 @@ impl Game {
         mouse_parms.activate();
         let mut engine = crate::engine_cmds::EngineState::new(&client.config.game);
         if !self.opts.hidden {
-            engine.motd.attach(&window);
+            engine.motd.attach(&output.window);
         }
         let mut chat = notify::Chat::default();
         let mut movie = None;
@@ -582,12 +521,12 @@ impl Game {
         // VGuiWrap2_Startup → CBaseUI::Start: the vgui2 tree with GameUI; `-console` is a raw
         // substring test of the command line.
         let mut vgui = gameui_host::SurfaceState::default();
+        // A plugin's skin draws the panels' look in place of their own.
+        let (skinned, skin) = plugins.vgui_skin().unzip();
         let mut gameui = {
             let mut ui = gameui_host::new_ui(&self.fs);
-            // A plugin's skin draws the panels' look in place of their own.
-            ui.set_skin(plugins.vgui_skin());
-            let tracker_text = gameui_host::read_text(&self.fs, "resource/TrackerScheme.res").unwrap_or_default();
-            let tracker = gs_vgui::scheme::Scheme::parse("resource/TrackerScheme.res", "BaseUI", &tracker_text);
+            ui.set_skin(skin);
+            let tracker = gameui_host::tracker_scheme(&self.fs);
             let menu = gameui_host::read_text(&self.fs, "resource/GameMenu.res");
             let layout = gameui_host::read_text(&self.fs, "resource/BackgroundLayout.txt");
             let console_flag = crate::cmdline::line().contains("-console");
@@ -615,11 +554,11 @@ impl Game {
         {
             let mut h = gameui.host.borrow_mut();
             let vm = |m: crate::video::Mode| gs_gameui::VideoMode { width: m.width, height: m.height, bpp: m.bpp };
-            h.video_modes = video.modes().iter().copied().map(vm).collect();
-            h.current_mode = vm(video.current_mode());
-            h.windowed = video.windowed;
+            h.video_modes = output.video.modes().iter().copied().map(vm).collect();
+            h.current_mode = vm(output.video.current_mode());
+            h.windowed = output.video.windowed;
             // GetCurrentRenderer's name: the running backend; the video options offer the others.
-            h.renderer = gs_render::gpu::backend_name(gpu.adapter.get_info().backend).to_owned();
+            h.renderer = gs_render::gpu::backend_name(output.gpu.adapter.get_info().backend).to_owned();
             h.renderers = renderers.iter().map(|&b| (gs_render::gpu::backend_name(b).to_owned(), gs_render::gpu::backend_label(b).to_owned())).collect();
             h.persona_name = persona.clone();
             h.steam_available = true;
@@ -644,8 +583,8 @@ impl Game {
         if let Some(audio) = &mut audio {
             audio.voice_init(&console);
             // The plugins' sounds hear the engine's from here on.
-            for plugin_audio in plugins.sounds(audio.rate()) {
-                audio.attach(plugin_audio);
+            for (plugin, sounds) in plugins.sounds(audio.rate()) {
+                audio.attach(plugin, sounds);
             }
         }
         {
@@ -666,8 +605,11 @@ impl Game {
                 movie: &mut movie,
                 ui_ops: &mut ui_ops,
                 plugins: &mut plugins,
+                output: &output,
+                commands: &plugin_commands,
+                now: &news.now,
             };
-            let adapter = gpu.adapter.get_info();
+            let adapter = output.gpu.adapter.get_info();
             // gl_dump's glGetString values: the adapter's vendor, name and driver (no extension
             // string on this renderer).
             let vendor = match adapter.vendor {
@@ -689,40 +631,23 @@ impl Game {
         client.config.sound_started = audio.is_some();
         // ForceReloadProfile: swap interval -1 (adaptive) with gl_vsync > 0, else 0; the first
         // GL_BeginRendering then applies (int)gl_vsync.
-        config.present_mode = present_mode_for(&surface, &gpu.adapter, if console.cvars.value("gl_vsync") > 0.0 { -1 } else { 0 });
-        surface.configure(&gpu.device, &config);
+        output.set_swap_interval(if console.cvars.value("gl_vsync") > 0.0 { -1 } else { 0 });
         let palette = self.fs.read("gfx/palette.lmp").context("gfx/palette.lmp")?;
-        let now = Instant::now();
         Ok(Running {
-            window,
-            blank_cursor,
-            relative_grab: false,
-            hidden: self.opts.hidden,
-            offscreen,
-            offscreen_frames: Default::default(),
-            video,
-            vid,
-            fbo,
-            stretch_aspect,
-            letterbox_scale: (1.0, 1.0),
-            surface,
-            gpu,
-            config,
+            output,
             renderer,
             plugins,
+            loader,
+            plugged: plugins::Plugged::new(auth, needs, skinned),
             plugin_commands,
             steam_friends: friends,
             fs: self.fs.clone(),
             client,
             map: None,
             angles,
-            grabbed: false,
-            raw_input: false,
-            raw_input_checked: 0.0,
-            cursor: (0, 0),
+            mouse: input::Mouse::new(blank_cursor, mouse_parms),
             console,
             input,
-            mouse_parms,
             hud,
             screen,
             titles,
@@ -731,9 +656,8 @@ impl Game {
             scr_fov: self.opts.fov,
             replay: None,
             movie,
-            realtime: 0.0,
+            clock: clock::Clock::new(Instant::now()),
             entered: None,
-            oldrealtime: 0.0,
             paused: false,
             center: scr::CenterPrint::default(),
             paused_pic,
@@ -744,57 +668,25 @@ impl Game {
             quit,
             engine,
             terminal: console::terminal_input(),
-            start: now,
-            last_loop: now,
-            // Sys_FloatTime counts from start-up, so the first frame's `host` spans it.
-            speeds_prev_end: now,
-            profile: (0, 0.0),
             active_app: true,
             page_focus: false,
-            swap_interval: 0,
-            throttle_ms: 0.0,
-            last_swap_end_ms: 0.0,
-            // Empty: the first frame applies gl_texturemode with the configured gl_ansio, as
-            // config.cfg's Cvar_Set of it does.
-            applied_texture_mode: String::new(),
-            applied_prefer_filtering: 1.0,
-            frametime: 0.0,
-            in_game_since: None,
-            shots: std::mem::take(&mut self.opts.shots),
-            launch_shots: std::mem::take(&mut self.opts.launch_shots),
+            filtering: frame::Filtering::default(),
+            script: script::Script::new(&mut self.opts),
             pending_shots: Vec::new(),
-            quit_after: self.opts.quit_after,
-            commands: std::mem::take(&mut self.opts.commands),
-            next_command_at: 0.0,
-            holds: std::mem::take(&mut self.opts.holds).into_iter().map(|(c, from, to)| (c, from, to, 0)).collect(),
-            looks: std::mem::take(&mut self.opts.looks),
-            keys: std::mem::take(&mut self.opts.keys),
-            typed: std::mem::take(&mut self.opts.typed),
-            clicks: std::mem::take(&mut self.opts.clicks),
-            overview_sprite: None,
-            plugin_white: None,
-            in_game_time: None,
             studio: StudioRenderer::new(self.fs.clone(), rng.clone()),
             view_state: ViewState::default(),
-            studio_handles: HashMap::new(),
-            registry: Registry::default(),
+            models: LevelModels::default(),
             effects: Effects::new(&palette, rng.clone()),
-            pvs: Vec::new(),
-            shadow_sprite: 0,
             client_events: ClientEvents::default(),
-            impacts: Vec::new(),
-            decals_removed: false,
-            smokes: Vec::new(),
-            detonations: Vec::new(),
+            happened: cs_plugin::Happened::default(),
             exploded: Vec::new(),
-            bullets: Vec::new(),
-            bleeding: Vec::new(),
-            head_stream: None,
-            bleeds: Vec::new(),
+            flashes: flash::Flashes::default(),
+            wounds: blood::Wounds::default(),
+            fights: crate::fights::Fights::default(),
+            news,
             audio,
             weapons: ClientWeapons::new(rng),
-            weapon_anims_seen: 0,
-            weapon_action: None,
+            weapon_anim: models::WeaponAnim::default(),
             last_view_angles: [0.0; 3],
             between: frame::Between::default(),
             gameui,
@@ -836,22 +728,12 @@ impl ApplicationHandler for Game {
         let chat_open = state.chat.is_open();
         let cursor_shown = state.plugins.wants_cursor(chat_open);
         let cursor = match &event {
-            WindowEvent::CursorMoved { position, .. } => state.window_to_vid(position.x as i32, position.y as i32),
-            _ => state.cursor,
+            WindowEvent::CursorMoved { position, .. } => state.output.window_to_vid(position.x as i32, position.y as i32),
+            _ => state.mouse.cursor,
         };
         let typed = (chat_open && !state.gameui.is_game_ui_active()).then(|| state.chat.typed());
         let mut edited = typed.clone();
-        let host = cs_plugin::Host {
-            window: &state.window,
-            device: &state.gpu.device,
-            queue: &state.gpu.queue,
-            format: state.config.format,
-            fs: &state.fs,
-            size: state.vid,
-            cvars: &state.console.cvars,
-            localize: &state.screen.localize,
-            commands: &state.plugin_commands,
-        };
+        let host = state.output.plugin_host(&state.fs, &state.console, &state.screen.localize, &state.plugin_commands);
         // The key it presses, as `bind` names it.
         let key = match &event {
             WindowEvent::KeyboardInput { event: k, .. } if k.state == ElementState::Pressed => match k.physical_key {
@@ -870,7 +752,16 @@ impl ApplicationHandler for Game {
         }
         .map(gs_console::keys::key_name);
         let mut cx = cs_plugin::InputContext { cursor, chat: edited.as_mut().map(|typed| cs_plugin::ChatEdit { typed, max_len: crate::notify::CHAT_MAX }), key: key.as_deref() };
-        let taken = state.plugins.input(&host, &event, &mut cx);
+        let mut taken = state.plugins.input(&host, &event, &mut cx);
+        // Then the simple hook, for the game's own keys.
+        if !taken
+            && state.client.state() == State::Active
+            && !chat_open
+            && !state.gameui.is_game_ui_active()
+            && let Some((key, down)) = key_transition(&event)
+        {
+            taken = state.plugins.key(&host, &state.news.now, &gs_console::keys::key_name(key), down);
+        }
         if let Some(line) = edited.filter(|e| Some(e) != typed.as_ref()) {
             state.chat.set_typed(&line);
         }
@@ -888,36 +779,23 @@ impl ApplicationHandler for Game {
                 state.shutdown();
                 event_loop.exit();
             }
-            // SDL_WINDOWEVENT_RESIZED: the window rect follows; the mode (vid, fonts, HUD) stays.
-            // The window equals the mode while windowed; fullscreen shows the mode's FBO.
-            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                state.config.width = size.width;
-                state.config.height = size.height;
-                state.surface.configure(&state.gpu.device, &state.config);
-                if state.video.windowed {
-                    if (size.width, size.height) != state.vid {
-                        let _ = state.window.request_inner_size(PhysicalSize::new(state.vid.0, state.vid.1));
-                    }
-                } else if state.fbo.is_none() && (size.width, size.height) != state.vid {
-                    state.fbo = Some(new_fbo(&state.gpu.device, state.vid, (state.config.format, &state.config.view_formats)));
-                }
-            }
+            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => state.output.resized(size),
             WindowEvent::CursorMoved { position, .. } => {
                 // IN_Accumulate without m_rawinput: GetCursorPos − the window centre, then
                 // IN_ResetMouse puts the cursor back in the centre.
-                if state.grabbed && !state.raw_input() {
-                    let size = state.window.inner_size();
+                if state.mouse.grabbed && !state.raw_input() {
+                    let size = state.output.window.inner_size();
                     let (dx, dy) = (position.x as i32 - (size.width / 2) as i32, position.y as i32 - (size.height / 2) as i32);
                     if dx != 0 || dy != 0 {
                         let visible = state.vgui_cursor_visible();
                         state.input.accumulate_mouse(dx, dy, visible);
-                        state.center_cursor();
+                        state.output.center_cursor();
                     }
                 }
-                state.cursor = state.window_to_vid(position.x as i32, position.y as i32);
-                state.hud.set_cursor(state.cursor.0, state.cursor.1);
+                state.mouse.cursor = cursor;
+                state.hud.set_cursor(cursor.0, cursor.1);
                 // BaseUISurface::AppHandler: vgui2 sees every event.
-                state.gameui.ui.cursor_moved(state.cursor.0, state.cursor.1);
+                state.gameui.ui.cursor_moved(cursor.0, cursor.1);
             }
             WindowEvent::MouseInput { state: pressed, button, .. } => {
                 let down = pressed == ElementState::Pressed;
@@ -936,8 +814,7 @@ impl ApplicationHandler for Game {
                             state.engine.motd.focus_game();
                         }
                         let (t, s) = (state.console.cvars.value("sdl_double_click_time"), state.console.cvars.value("sdl_double_click_size"));
-                        let cursor = state.cursor;
-                        state.vgui_input.mouse_down(&mut state.gameui.ui, code, cursor, t, s);
+                        state.vgui_input.mouse_down(&mut state.gameui.ui, code, state.mouse.cursor, t, s);
                     } else {
                         state.gameui.ui.mouse_released(code);
                     }
@@ -954,7 +831,7 @@ impl ApplicationHandler for Game {
                     // The menu gets the click; mouse buttons are not key events meanwhile, but
                     // a release still ends a `+command` held from before.
                     if down {
-                        let (x, y) = state.cursor;
+                        let (x, y) = state.mouse.cursor;
                         let (hud, mut eng) = state.hud_host();
                         hud.click(x, y, button == MouseButton::Left, &mut eng);
                         if let Some(key) = key {
@@ -962,7 +839,7 @@ impl ApplicationHandler for Game {
                         }
                     } else {
                         if button == MouseButton::Left {
-                            let (x, y) = state.cursor;
+                            let (x, y) = state.mouse.cursor;
                             let (hud, mut eng) = state.hud_host();
                             hud.release(x, y, &mut eng);
                         }
@@ -974,7 +851,7 @@ impl ApplicationHandler for Game {
                 }
                 let Some(key) = key else { return };
                 // IN_MouseEvent: no button key events while the camera holds the mouse.
-                if !state.grabbed {
+                if !state.mouse.grabbed {
                     state.key_taken(key, down, "the desktop (the mouse is not held)");
                 } else if state.input.cam.mouse_in_use {
                     state.key_taken(key, down, "the camera");
@@ -994,7 +871,7 @@ impl ApplicationHandler for Game {
                 if state.hud.cursor_visible() && !state.gameui.is_game_ui_active() {
                     let (hud, mut eng) = state.hud_host();
                     hud.wheel(notches, &mut eng);
-                } else if state.grabbed || state.gameui.is_game_ui_active() {
+                } else if state.mouse.grabbed || state.gameui.is_game_ui_active() {
                     // Key_Event(MWHEELUP / MWHEELDOWN) press and release, through the filter.
                     let key = if notches > 0 { gs_console::keys::K_MWHEELUP } else { gs_console::keys::K_MWHEELDOWN };
                     state.key_input(key, true, false);
@@ -1005,7 +882,7 @@ impl ApplicationHandler for Game {
             // before each frame; music pauses while the window is in the background. The focus
             // moving into the MOTD page (the window stays in front) and back is no switch.
             WindowEvent::Focused(active) => {
-                if !active && state.engine.motd.shows_pages() && crate::ffi::is_foreground(&state.window) {
+                if !active && state.engine.motd.shows_pages() && crate::ffi::is_foreground(&state.output.window) {
                     state.page_focus = true;
                 } else if !(active && std::mem::take(&mut state.page_focus)) {
                     state.app_activate(active);
@@ -1023,6 +900,15 @@ impl ApplicationHandler for Game {
                 if code == KeyCode::F12 && down && !event.repeat {
                     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
                     state.pending_shots.push(PathBuf::from(format!("screenshots/game_{stamp}.png")));
+                }
+                // F6 opens the plugins' window (not in the original), unless the player has it
+                // do something (the original's quicksave does nothing in a multiplayer game).
+                if code == KeyCode::F6 && down && !event.repeat {
+                    let bound = console::key_number(code).map_or("", |key| state.console.bindings.get(key));
+                    if bound.is_empty() || bound.eq_ignore_ascii_case("save quick") {
+                        state.ui_ops.push(UiOp::Plugins);
+                        return;
+                    }
                 }
                 // The engine's Key_Event first ...
                 if code != KeyCode::F12
@@ -1048,7 +934,7 @@ impl ApplicationHandler for Game {
     }
 
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
-        let Some(state) = self.state.as_mut().filter(|s| s.grabbed) else { return };
+        let Some(state) = self.state.as_mut().filter(|s| s.mouse.grabbed) else { return };
         // IN_Accumulate with m_rawinput: SDL relative (raw) motion.
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && state.raw_input()
@@ -1063,7 +949,7 @@ impl ApplicationHandler for Game {
         state.poll_page_focus();
         // CEngine::Frame's first statement, every loop iteration: CCDAudio::Frame.
         if let Some(audio) = &mut state.audio {
-            audio.music_frame(&mut state.console.cvars, state.start.elapsed().as_secs_f64());
+            audio.music_frame(&mut state.console.cvars, state.clock.start.elapsed().as_secs_f64());
         }
         // CEngine::Frame → Host_Frame: every iteration advances realtime; the limiter decides
         // whether this one is a host frame. Frames run whether or not the window is visible.
@@ -1085,35 +971,6 @@ impl ApplicationHandler for Game {
             _ => ControlFlow::Poll,
         };
         event_loop.set_control_flow(flow);
-    }
-}
-
-/// A `vid`-sized frame texture in the surface's format, viewable as its view formats.
-fn frame_texture(device: &wgpu::Device, vid: (u32, u32), (format, view_formats): (wgpu::TextureFormat, &[wgpu::TextureFormat]), label: &'static str, usage: wgpu::TextureUsages) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d { width: vid.0, height: vid.1, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage,
-        view_formats,
-    })
-}
-
-/// The fullscreen FBO (mode-sized, sampled by the presenter) and its presenter.
-fn new_fbo(device: &wgpu::Device, vid: (u32, u32), formats: (wgpu::TextureFormat, &[wgpu::TextureFormat])) -> (wgpu::Texture, gs_render::present::Present) {
-    (frame_texture(device, vid, formats, "fbo", wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING), gs_render::present::Present::new(device, formats.0))
-}
-
-/// `SDL_GL_SetSwapInterval(interval)` as a present mode: 1 vsync, -1 adaptive (relaxed FIFO
-/// where the surface has it), 0 none.
-fn present_mode_for(surface: &wgpu::Surface, adapter: &wgpu::Adapter, interval: i32) -> wgpu::PresentMode {
-    match interval {
-        0 => wgpu::PresentMode::AutoNoVsync,
-        i if i < 0 && surface.get_capabilities(adapter).present_modes.contains(&wgpu::PresentMode::FifoRelaxed) => wgpu::PresentMode::FifoRelaxed,
-        _ => wgpu::PresentMode::AutoVsync,
     }
 }
 

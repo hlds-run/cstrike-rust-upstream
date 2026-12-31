@@ -292,6 +292,32 @@ fn config_values_cannot_close_their_quotes() {
     assert!(!text.lines().any(|l| l.starts_with("connect")), "{text}");
 }
 
+/// `exec` runs a config too big for the command buffer line by line, and there any control
+/// character ends a line: none a server put into a value may make a command of the rest.
+#[test]
+fn a_config_a_server_made_big_runs_nothing_of_its_own() {
+    let mut c = Console::new(true);
+    let names: Vec<String> = (0..40).map(|i| format!("kept_{i}")).collect();
+    names.iter().for_each(|n| _ = c.register_cvar(n, "0", cvar_flags::ARCHIVE));
+    c.bindings.set(b'w', "+forward");
+    c.bindings.set(keys::K_SPACE, "+jump");
+    let mut h = connected();
+    for n in &names {
+        c.stuff_text(&mut h, &format!("{n} \"{}\u{1}quit\u{b}\"\n", "x".repeat(450)), StuffPolicy::default());
+        c.execute(&mut h);
+    }
+    c.stuff_text(&mut h, "setinfo \"a\u{1}quit\u{2}\" \"b\tquit\u{1}\"\n", StuffPolicy::default());
+    c.execute(&mut h);
+    let text = c.config_text(h.userinfo()).unwrap_or_default();
+    assert!(text.len() > crate::cbuf::CBUF_SIZE, "{} bytes", text.len());
+    let mut next = Console::new(true);
+    names.iter().for_each(|n| _ = next.register_cvar(n, "0", cvar_flags::ARCHIVE));
+    let mut h = Host { files: HashMap::from([("config.cfg".to_owned(), text)]), ..connected() };
+    run(&mut next, &mut h, "exec config.cfg\n");
+    assert_eq!(h.commands, Vec::<Vec<String>>::new());
+    assert!(next.cvars.string("kept_39").ends_with("xquit"), "the value itself is kept");
+}
+
 /// The keys servers add stay in config.cfg as in the original until `setinfo_clear` takes them
 /// out (all but the client's own, or just those named), which server text cannot run.
 #[test]
@@ -312,4 +338,56 @@ fn setinfo_clear_removes_the_keys_servers_added() {
     run(&mut c, &mut h, "setinfo_clear\n");
     assert_eq!(keys(&mut h), ["_vgui_menus", "rate"]);
     assert_eq!(h.sent, ["setinfo \"lang\" \"\"\n", "setinfo \"_rbb\" \"\"\n", "setinfo \"_pw\" \"\"\n"]);
+}
+
+/// A plugin's next copy may have other commands and defaults; what the player set stays.
+#[test]
+fn a_plugins_commands_and_cvars_go_with_it_and_come_back_as_the_player_had_them() {
+    let mut c = Console::new(true);
+    let mut h = Host::default();
+    let set = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    c.register_cvar("volume", "0.8", cvar_flags::ARCHIVE);
+    c.owned_by(7, |c| {
+        c.register_command("frags_reset", 0);
+        c.register_cvar("frags_on", "1", cvar_flags::ARCHIVE);
+        c.register_cvar("frags_x", "20", cvar_flags::ARCHIVE);
+        c.register_cvar("frags_now", "0", 0);
+    });
+    run(&mut c, &mut h, "frags_x 55\nfrags_now 3\nvolume 0.3\n");
+    assert_eq!(c.set_of(7), [set("frags_x", "55"), set("frags_now", "3")]);
+    let kept = c.set_of(7);
+    c.disown(7);
+    assert!(c.cvars.find("frags_on").is_none() && !c.command_names().any(|n| n == "frags_reset"));
+    assert_eq!(c.cvars.string("volume"), "0.3", "the game's own stay");
+    c.owned_by(8, |c| {
+        c.register_cvar("frags_on", "0", 0);
+        c.register_cvar("frags_x", "30", 0);
+    });
+    c.give_back(8, &kept);
+    assert_eq!((c.cvars.string("frags_on"), c.cvars.string("frags_x")), ("0", "55"));
+}
+
+/// What the player set of a plugin's is kept apart from `config.cfg`, which is written without
+/// it while it is off; and nothing but its own cvars is taken from there.
+#[test]
+fn a_plugins_settings_are_kept_in_lines_of_their_own() {
+    let mut c = Console::new(true);
+    let mut h = Host::default();
+    c.register_cvar("volume", "0.8", cvar_flags::ARCHIVE);
+    c.owned_by(1, |c| {
+        c.register_cvar("frags_text", "Frags", cvar_flags::ARCHIVE);
+        c.register_cvar("frags_x", "20", cvar_flags::ARCHIVE);
+        c.register_cvar("frags_now", "0", 0);
+    });
+    run(&mut c, &mut h, "frags_text \"My frags\"\nfrags_now 3\nbind w +forward\nbind s +back\n");
+    let text = c.settings_text(1);
+    assert_eq!(text, "frags_text \"My frags\"\n", "those that are kept, not at their defaults");
+    let config = c.config_text(&InfoString::new(256)).unwrap();
+    assert!(config.contains("volume") && !config.contains("frags"), "{config}");
+    c.cvars.direct_set("frags_text", "Frags");
+    let mut values = Console::parse_settings(&text);
+    assert_eq!(values, [("frags_text".to_owned(), "My frags".to_owned())]);
+    values.push(("volume".to_owned(), "0".to_owned()));
+    c.give_back(1, &values);
+    assert_eq!((c.cvars.string("frags_text"), c.cvars.string("volume")), ("My frags", "0.8"));
 }

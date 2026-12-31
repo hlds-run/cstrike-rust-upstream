@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "addons/frags"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +11,9 @@ publish = false
 [workspace.dependencies]
 cs-client = { path = "crates/cs-client" }
 cs-plugin = { path = "crates/cs-plugin" }
+cs-plugin-file = { path = "crates/cs-plugin-file" }
+cstrike-engine = { path = "crates/cstrike-engine" }
+cstrike-game = { path = "crates/cstrike-game" }
 gs-assets = { path = "crates/gs-assets" }
 gs-client = { path = "crates/gs-client" }
 gs-common = { path = "crates/gs-common" }
@@ -35,9 +38,7 @@ gs-hltv = { path = "crates/gs-hltv" }
 
 bytemuck = { version = "1.25", features = ["derive"] }
 bzip2 = "0.6"
-# Builds gs-voicecodec's vendored libopus and SILK SDK.
-cc = "1.11"
-# Links the icon resource into the executable (cstrike-client).
+# Links cstrike-game's icon resource into the executable (cstrike-client).
 embed-resource = "3.0"
 cpal = "0.17"
 fontdue = "0.9"
@@ -66,6 +67,10 @@ cookie_store = { version = "0.22", default-features = false, features = ["serde_
 url = "2.5"
 # ISystem::Get/SetClipboardText.
 arboard = { version = "3.6", default-features = false }
+# A plugin's file is known by its digest (cs-plugin-file).
+sha2 = "0.10"
+# The window a crash is told in: the platform's own dialog.
+rfd = { version = "0.18", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

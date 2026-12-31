@@ -3,9 +3,16 @@
 //! its quirks (every bone decodes bone 0's animation stream; per-sequence boxes are re-centred on
 //! the origin; part of the decoding happens in f64).
 
+use std::cell::Cell;
+
 use crate::FormatError;
 
 const WHAT: &str = "studio bounds";
+/// The most values read of a model, for each of its bytes and in all: ten times what any of a
+/// game's models take. The counts of a hostile one could keep the engine's loops going for
+/// years.
+const MAX_READS_A_BYTE: usize = 256;
+const MAX_READS: usize = 1 << 28;
 const IDST: i32 = 0x5453_4449;
 const BODYPART_SIZE: i64 = 76;
 const MODEL_SIZE: i64 = 112;
@@ -33,12 +40,17 @@ const BONE_SCALE: i64 = 88;
 const SEQ_NUMFRAMES: i64 = 56;
 const SEQ_ANIMINDEX: i64 = 124;
 
-struct Buf<'a>(&'a [u8]);
+struct Buf<'a> {
+    data: &'a [u8],
+    /// Values that may still be read.
+    left: Cell<usize>,
+}
 
 impl Buf<'_> {
     fn bytes<const N: usize>(&self, off: i64) -> Result<[u8; N], FormatError> {
         let start = usize::try_from(off).map_err(|_| FormatError::Truncated { what: WHAT, offset: 0 })?;
-        let slice = self.0.get(start..start + N).ok_or(FormatError::Truncated { what: WHAT, offset: start })?;
+        let slice = self.data.get(start..start + N).ok_or(FormatError::Truncated { what: WHAT, offset: start })?;
+        self.left.set(self.left.get().checked_sub(1).ok_or_else(|| FormatError::Invalid { what: WHAT, detail: "no end to it".to_owned() })?);
         let mut out = [0u8; N];
         out.copy_from_slice(slice);
         Ok(out)
@@ -140,7 +152,7 @@ pub type Bounds = ([f32; 3], [f32; 3]);
 /// Bounds of a studio model file. `Ok(None)` when it is not an `IDST` model (the engine returns
 /// 0); `Err` when the engine's unchecked reads would leave the file (its result is undefined).
 pub fn studio_bounds(data: &[u8]) -> Result<Option<Bounds>, FormatError> {
-    let buf = Buf(data);
+    let buf = Buf { data, left: Cell::new(MAX_READS.min(MAX_READS_A_BYTE * data.len())) };
     if data.len() < 4 || buf.i32(0)? != IDST {
         return Ok(None);
     }

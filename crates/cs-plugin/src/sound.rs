@@ -20,6 +20,25 @@ pub enum SoundFrom {
     Hud,
 }
 
+/// What the entity a sound starts on is, where the engine knows (`svc_sound`'s): what a plugin
+/// chooses a sound of its own by.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SoundOn<'a> {
+    /// The weapon model a player holds (`models/p_awp.mdl`).
+    pub weapon: Option<&'a str>,
+    /// The local player's field of view as the newest packet has it (they zoom in or out).
+    pub fov: Option<f32>,
+    /// The weapons the local player has as the newest packet has them (a bit for each `m_iId`):
+    /// with what they just picked up, wherever the message of it is.
+    pub carries: Option<u32>,
+    /// The texture type (`PM_FindTextureType`'s `W`, `M`, …; `C` also where it knows none) of
+    /// most of a brush entity's surface (a door's).
+    pub material: Option<u8>,
+    /// How far a brush entity is from where the level has it: the larger of its units and its
+    /// degrees (a door's: 0 closed).
+    pub moved: f32,
+}
+
 /// A sound the engine is about to start, change or stop.
 #[derive(Debug, Clone, Copy)]
 pub struct SoundCue<'a> {
@@ -34,6 +53,7 @@ pub struct SoundCue<'a> {
     /// `SND_*`: a stop or a change of a playing sound when `SND_STOP` / `SND_CHANGE_*` is set.
     pub flags: i32,
     pub from: SoundFrom,
+    pub on: SoundOn<'a>,
 }
 
 /// The listener of a frame's sound update (`S_Update`).
@@ -68,8 +88,12 @@ pub trait PluginSounds {
     /// `svc_stopsound`: the sound on `entity`'s `channel` stops.
     fn stop(&mut self, _entity: i32, _channel: i32) {}
 
-    /// `S_StopAllSounds`.
+    /// `S_StopAllSounds`: every sound ends (`stopsound` does it in the middle of a level).
     fn stop_all(&mut self) {}
+
+    /// The level is over, by a disconnect or for another, its sounds stopped
+    /// ([`PluginSounds::stop_all`]): what is known of it goes too.
+    fn level_over(&mut self) {}
 
     /// The frame's listener, after the frame's sounds started.
     fn update(&mut self, frame: &SoundFrame);

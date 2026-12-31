@@ -238,7 +238,7 @@ impl GameInfoDialog {
         }
         let addr = self.addr();
         if !self.password.is_empty() {
-            self.sb.add_text_command(&format!("password \"{}\"\n", self.password));
+            self.sb.add_text_command(&format!("password {}\n", gs_common::token::quoted(&self.password)));
         }
         self.sb.add_text_command(&format!("connect {addr}\n"));
         ui.post(me, Msg::new("Close"), Some(me), 0.0);

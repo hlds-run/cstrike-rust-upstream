@@ -5,6 +5,7 @@
 //! reloaded from each command's starting state.
 
 mod action;
+pub mod damage;
 mod info;
 mod melee;
 mod pistols;
@@ -514,6 +515,11 @@ impl ClientWeapons {
     /// `m_iShotsFired` of weapon `weapon`.
     pub fn shots_fired(&self, weapon: i32) -> i32 {
         usize::try_from(weapon).ok().and_then(|k| self.weapons.get(k)).map_or(0, |w| w.shots_fired)
+    }
+
+    /// Weapon `weapon` is reloading (`m_fInReload`).
+    pub fn reloading(&self, weapon: i32) -> bool {
+        usize::try_from(weapon).ok().and_then(|k| self.weapons.get(k)).is_some_and(|w| w.in_reload)
     }
 
     /// The draw of weapon `weapon` still holds the player: `m_flNextAttack` runs and the

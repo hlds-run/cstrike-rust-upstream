@@ -225,6 +225,15 @@ impl Bsp {
     /// Cross-references are checked once here so consumers may index without re-validating.
     fn validate(&self) -> Result<(), FormatError> {
         let bad = |detail: String| Err(FormatError::Invalid { what: WHAT, detail });
+        if self.models.is_empty() {
+            return bad("no world".to_owned());
+        }
+        if let Some(i) = self.vertices.iter().position(|v| !v.iter().all(|c| c.abs() <= MAX_COORDINATE)) {
+            return bad(format!("vertex {i} is outside any map"));
+        }
+        if let Some(i) = self.planes.iter().position(|p| !p.dist.is_finite() || !p.normal.iter().all(|c| c.is_finite())) {
+            return bad(format!("plane {i} is not a number"));
+        }
         for (i, e) in self.edges.iter().enumerate() {
             if e.iter().any(|&v| usize::from(v) >= self.vertices.len()) {
                 return bad(format!("edge {i} references missing vertex"));
@@ -237,7 +246,7 @@ impl Bsp {
         }
         for (i, f) in self.faces.iter().enumerate() {
             let end = f.first_edge as usize + usize::from(f.num_edges);
-            if f.num_edges < 3 || end > self.surfedges.len() {
+            if !(3..=MAX_FACE_EDGES).contains(&f.num_edges) || end > self.surfedges.len() {
                 return bad(format!("face {i} edge range {}+{}", f.first_edge, f.num_edges));
             }
             if usize::from(f.texinfo) >= self.texinfo.len() || usize::from(f.plane) >= self.planes.len() {
@@ -266,6 +275,21 @@ impl Bsp {
             if n.plane as usize >= self.planes.len() {
                 return bad(format!("node {i} references missing plane"));
             }
+            if usize::from(n.first_face) + usize::from(n.num_faces) > self.faces.len() {
+                return bad(format!("node {i} face range {}+{}", n.first_face, n.num_faces));
+            }
+        }
+        for (what, used, there) in [
+            ("edges", self.faces.iter().map(|f| usize::from(f.num_edges)).sum::<usize>(), self.surfedges.len()),
+            ("models' faces", self.models.iter().map(|m| m.num_faces as usize).sum(), self.faces.len()),
+            ("nodes' faces", self.nodes.iter().map(|n| usize::from(n.num_faces)).sum(), self.faces.len()),
+        ] {
+            if used > MAX_SHARING * there {
+                return bad(format!("{what}: {there} used {used} times"));
+            }
+        }
+        if let Some(world) = self.models.first().filter(|m| m.vis_leafs > self.leafs.len() as i32) {
+            return bad(format!("{} leafs to see, {} there are", world.vis_leafs, self.leafs.len()));
         }
         // Hull 0 puts a leaf's contents where a node child goes (`Mod_MakeHull0`), as an i16:
         // only a negative one ends the walk, anything else would be followed as a node index.
@@ -275,12 +299,14 @@ impl Bsp {
             }
         }
         // The tree walks (point leaf, hull traces, light and decal walks) follow children
-        // blindly: a child leading back to an ancestor would loop or recurse forever, and a
-        // degenerate chain would exhaust the stack.
-        for (what, depth) in [("node", tree_depth(self.nodes.len(), |i| self.nodes[i].children)), ("clipnode", tree_depth(self.clipnodes.len(), |i| self.clipnodes[i].children))] {
-            match depth {
+        // blindly: a child leading back to an ancestor would loop or recurse forever, a
+        // degenerate chain would exhaust the stack, and nodes each shared by two parents would
+        // double the walk with every one.
+        for (what, size) in [("node", tree_size(self.nodes.len(), |i| self.nodes[i].children)), ("clipnode", tree_size(self.clipnodes.len(), |i| self.clipnodes[i].children))] {
+            match size {
                 None => return bad(format!("{what} tree has a cycle")),
-                Some(d) if d > MAX_TREE_DEPTH => return bad(format!("{what} tree {d} deep")),
+                Some((depth, _)) if depth > MAX_TREE_DEPTH => return bad(format!("{what} tree {depth} deep")),
+                Some((_, walk)) if walk > MAX_TREE_WALK => return bad(format!("{what} tree of {walk} shared nodes")),
                 Some(_) => {}
             }
         }
@@ -344,18 +370,35 @@ impl Bsp {
     }
 }
 
+/// How many times over a map's parts may use what they are made of: its faces the edges, its
+/// models and nodes the faces. A compiler's use each once; in a hostile map every face could
+/// name all the edges, and half a megabyte would come to gigabytes.
+const MAX_SHARING: usize = 4;
+
+/// The farthest a vertex may be from the middle: the engine's own maps reach 4096 units, the
+/// largest made 32768.
+const MAX_COORDINATE: f32 = 65536.0;
+
+/// The most edges of a face: a compiler's polygon has up to 128 points.
+const MAX_FACE_EDGES: u16 = 256;
+
 /// The deepest path a node tree may have. Compiled maps stay far below it; the recursive walks
 /// over the tree must fit the stack.
 const MAX_TREE_DEPTH: usize = 1024;
 
+/// The most nodes a walk over all of a tree may pass, one shared by several parents counted for
+/// each (newer compilers join alike parts of the clipnodes).
+const MAX_TREE_WALK: u32 = 1 << 20;
+
 /// The longest root-to-leaf path through the graph whose node `i` has `children(i)` (a negative
-/// or out-of-range child is a leaf); `None` when a child leads back to a node on the current
-/// path. Shared subtrees are fine.
-fn tree_depth(count: usize, children: impl Fn(usize) -> [i16; 2]) -> Option<usize> {
+/// or out-of-range child is a leaf), and the most nodes a walk down all of the paths from one
+/// passes; `None` when a child leads back to a node on the current path.
+fn tree_size(count: usize, children: impl Fn(usize) -> [i16; 2]) -> Option<(usize, u32)> {
     const ON_PATH: usize = usize::MAX;
     let node = |c: i16| usize::try_from(c).ok().filter(|&c| c < count);
     // 0: not seen; ON_PATH: on the walk's stack; else 1 + the deepest child.
     let mut depth = vec![0usize; count];
+    let mut walk = vec![0u32; count];
     let mut deepest = 0;
     let mut stack: Vec<(usize, u8)> = Vec::new();
     for root in 0..count {
@@ -381,12 +424,13 @@ fn tree_depth(count: usize, children: impl Fn(usize) -> [i16; 2]) -> Option<usiz
             } else {
                 let d = 1 + children(n).into_iter().filter_map(node).map(|c| depth[c]).max().unwrap_or(0);
                 depth[n] = d;
+                walk[n] = children(n).into_iter().filter_map(node).fold(1, |sum: u32, c| sum.saturating_add(walk[c]));
                 deepest = deepest.max(d);
                 stack.pop();
             }
         }
     }
-    Some(deepest)
+    Some((deepest, walk.into_iter().max().unwrap_or(0)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,6 +488,9 @@ pub fn decompress_vis(src: &[u8], row: usize) -> Vec<u8> {
     out
 }
 
+/// The most textures of a map: eight times the engine's `MAX_MAP_TEXTURES`.
+const MAX_TEXTURES: usize = 4096;
+
 fn parse_textures(data: &[u8]) -> Result<Vec<Option<MipTex>>, FormatError> {
     if data.is_empty() {
         return Ok(Vec::new());
@@ -453,12 +500,21 @@ fn parse_textures(data: &[u8]) -> Result<Vec<Option<MipTex>>, FormatError> {
         what: "bsp textures",
         detail: "negative texture count".to_owned(),
     })?;
+    if count > MAX_TEXTURES {
+        return Err(FormatError::Invalid { what: "bsp textures", detail: format!("{count} textures") });
+    }
     let offsets: Vec<i32> = (0..count).map(|_| r.i32()).collect::<Result<_, _>>()?;
+    // Every offset may point at the same texture.
+    let mut room = MAX_SHARING * data.len();
     offsets
         .into_iter()
-        .map(|offset| match usize::try_from(offset) {
-            Ok(offset) => Reader::at(data, offset, "bsp textures").and_then(|_| MipTex::parse(&data[offset..])).map(Some),
-            Err(_) => Ok(None),
+        .map(|offset| {
+            let Ok(offset) = usize::try_from(offset) else { return Ok(None) };
+            Reader::at(data, offset, "bsp textures")?;
+            let texture = MipTex::parse(&data[offset..])?;
+            let size = texture.data.iter().flat_map(|d| &d.mips).map(Vec::len).sum();
+            room = room.checked_sub(size).ok_or_else(|| FormatError::Invalid { what: "bsp textures", detail: format!("{count} textures share {} bytes", data.len()) })?;
+            Ok(Some(texture))
         })
         .collect()
 }
@@ -483,14 +539,67 @@ mod tests {
 
     /// A downloaded map whose node children lead back up the tree hung or overflowed the stack.
     #[test]
-    fn tree_depth_rejects_cycles_and_measures_shared_subtrees() {
+    fn tree_size_rejects_cycles_and_measures_shared_subtrees() {
         let chain = [[1, -1], [2, -1], [-1, -2]];
-        assert_eq!(tree_depth(3, |i| chain[i]), Some(3));
+        assert_eq!(tree_size(3, |i| chain[i]), Some((3, 3)));
         let shared = [[1, 2], [2, -1], [-1, -1]];
-        assert_eq!(tree_depth(3, |i| shared[i]), Some(3), "node 2 under both 0 and 1");
+        assert_eq!(tree_size(3, |i| shared[i]), Some((3, 4)), "node 2 under both 0 and 1");
         let cycle = [[1, -1], [2, -1], [-1, 0]];
-        assert_eq!(tree_depth(3, |i| cycle[i]), None);
-        assert_eq!(tree_depth(1, |_| [0, -1]), None, "a node that is its own child");
-        assert_eq!(tree_depth(1, |_| [7, -1]), Some(1), "out-of-range children end the walk");
+        assert_eq!(tree_size(3, |i| cycle[i]), None);
+        assert_eq!(tree_size(1, |_| [0, -1]), None, "a node that is its own child");
+        assert_eq!(tree_size(1, |_| [7, -1]), Some((1, 1)), "out-of-range children end the walk");
+        // Both children of each are the next: twice the walk with every one.
+        assert_eq!(tree_size(100, |i| [i as i16 + 1; 2]), Some((100, u32::MAX)));
+    }
+
+    /// A map of one face, its lumps in their order.
+    fn one_face(lumps: [Vec<u8>; lump::COUNT]) -> Vec<u8> {
+        let mut raw = VERSION.to_le_bytes().to_vec();
+        let mut at = 4 + 8 * lump::COUNT;
+        for l in &lumps {
+            raw.extend([at as i32, l.len() as i32].iter().flat_map(|v| v.to_le_bytes()));
+            at += l.len();
+        }
+        raw.extend(lumps.concat());
+        raw
+    }
+
+    /// The lumps of a triangle in the plane z = 0, seen from one leaf.
+    fn triangle() -> [Vec<u8>; lump::COUNT] {
+        let floats = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let words = |v: &[i32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let shorts = |v: &[i16]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let mut l: [Vec<u8>; lump::COUNT] = Default::default();
+        l[lump::PLANES] = [floats(&[0.0, 0.0, 1.0, 0.0]), words(&[2])].concat();
+        l[lump::TEXTURES] = words(&[1, -1]);
+        l[lump::VERTEXES] = floats(&[0.0, 0.0, 0.0, 64.0, 0.0, 0.0, 0.0, 64.0, 0.0]);
+        l[lump::NODES] = [words(&[0]), shorts(&[-1, -1, 0, 0, 0, 64, 64, 0, 0, 1])].concat();
+        l[lump::TEXINFO] = [floats(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]), words(&[0, 0])].concat();
+        l[lump::FACES] = [shorts(&[0, 0]), words(&[0]), shorts(&[3, 0]), words(&[-1, -1])].concat();
+        l[lump::LEAFS] = [words(&[contents::EMPTY, -1]), shorts(&[0; 10])].concat();
+        l[lump::EDGES] = shorts(&[0, 1, 1, 2, 2, 0]);
+        l[lump::SURFEDGES] = words(&[0, 1, 2]);
+        l[lump::MODELS] = [floats(&[0.0; 9]), words(&[0, 0, 0, 0, 1, 0, 1])].concat();
+        l
+    }
+
+    /// Half a megabyte of a downloaded map came to gigabytes, or to a mesh without end.
+    #[test]
+    fn a_map_without_a_world_or_too_big_for_the_memory_is_refused() {
+        assert!(Bsp::parse(&one_face(triangle())).is_ok());
+        let refused = |lump: usize, change: &dyn Fn(&mut Vec<u8>)| {
+            let mut l = triangle();
+            change(&mut l[lump]);
+            Bsp::parse(&one_face(l)).is_err()
+        };
+        assert!(refused(lump::MODELS, &|l| l.clear()), "no world");
+        assert!(refused(lump::VERTEXES, &|l| l[..4].copy_from_slice(&1e30f32.to_le_bytes())), "a vertex far off");
+        assert!(refused(lump::VERTEXES, &|l| l[..4].copy_from_slice(&f32::NAN.to_le_bytes())), "one that is nowhere");
+        assert!(refused(lump::PLANES, &|l| l[12..16].copy_from_slice(&f32::NAN.to_le_bytes())), "a plane that is nowhere");
+        assert!(refused(lump::MODELS, &|l| l[52..56].copy_from_slice(&i32::MAX.to_le_bytes())), "more leafs to see than there are");
+        assert!(refused(lump::MODELS, &|l| *l = l.repeat(5)), "five models of one face");
+        assert!(refused(lump::FACES, &|l| *l = l.repeat(5)), "five faces of three edges");
+        assert!(refused(lump::NODES, &|l| *l = l.repeat(5)), "five nodes of one face");
+        assert!(refused(lump::NODES, &|l| l[20..22].copy_from_slice(&1u16.to_le_bytes())), "a node of a face that is not there");
     }
 }

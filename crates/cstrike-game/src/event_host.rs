@@ -23,10 +23,12 @@ pub struct EventOutput {
     pub remove_all_decals: bool,
     /// `EV_PlaySound` / `EV_StopSound`.
     pub sounds: Vec<SoundRequest>,
-    /// Smoke grenades' detonations a plugin draws the smokes of ([`EventApi::smoke_detonation`]).
-    pub smokes: Vec<[f32; 3]>,
     /// The bullets fired, from where to where ([`EventApi::bullet`]).
     pub bullets: Vec<([f32; 3], [f32; 3])>,
+    /// The bullets' impacts a plugin shows the sparks and dust of ([`EventApi::bullet_strike`]).
+    pub strikes: Vec<cs_plugin::Strike>,
+    /// The shots a plugin draws the tracers of ([`EventHost::shot`]).
+    pub shots: Vec<cs_plugin::Shot>,
 }
 
 /// A bullet's impact on a surface: where, the surface's normal and texture type.
@@ -52,14 +54,18 @@ pub struct EventHost<'a> {
     physents: Vec<Physent>,
     /// `cl_solid_players`: `EV_SetSolidPlayers` adds the players.
     pub solid_players: bool,
-    /// A plugin draws the smoke grenades' smokes ([`cs_plugin::Takeover::GrenadeSmokes`]).
-    pub plugin_smokes: bool,
+    /// A plugin shows what the bullets' impacts throw up ([`cs_plugin::Takeover::ImpactEffects`]):
+    /// the eye, and how far from it.
+    pub plugin_strikes: Option<([f32; 3], f32)>,
+    /// The shot the event handled now is, its bullets added as they fly, when a plugin draws the
+    /// tracers ([`cs_plugin::Takeover::Tracers`]).
+    pub shot: Option<cs_plugin::Shot>,
 }
 
 impl<'a> EventHost<'a> {
     pub fn new(client: &'a Client, effects: &'a mut Effects, env: ClientEnv<'a>, viewheight: [f32; 3], view_attachments: [[f32; 3]; 4]) -> Self {
         let physents = client.event_physents(-1);
-        Self { client, effects, env, viewheight, view_attachments, out: EventOutput::default(), impact: None, physents, solid_players: true, plugin_smokes: false }
+        Self { client, effects, env, viewheight, view_attachments, out: EventOutput::default(), impact: None, physents, solid_players: true, plugin_strikes: None, shot: None }
     }
 }
 
@@ -153,15 +159,19 @@ impl EventApi for EventHost<'_> {
         self.impact = Some(BulletImpact { origin, normal, texture_type });
     }
 
-    fn bullet(&mut self, src: [f32; 3], end: [f32; 3]) {
-        self.out.bullets.push((src, end));
+    fn shows_strikes(&self, at: [f32; 3]) -> bool {
+        self.plugin_strikes.is_some_and(|(eye, reach)| glam::Vec3::from(eye).distance(at.into()) <= reach)
     }
 
-    fn smoke_detonation(&mut self, origin: [f32; 3]) -> bool {
-        if self.plugin_smokes {
-            self.out.smokes.push(origin);
+    fn bullet_strike(&mut self, origin: [f32; 3], normal: [f32; 3], from: [f32; 3], fired: [f32; 3], texture_type: u8) {
+        self.out.strikes.push(cs_plugin::Strike { origin, normal, from, fired, texture_type });
+    }
+
+    fn bullet(&mut self, src: [f32; 3], end: [f32; 3], hit: [f32; 3]) {
+        self.out.bullets.push((src, end));
+        if let Some(shot) = &mut self.shot {
+            shot.bullets.push((src, hit));
         }
-        self.plugin_smokes
     }
 
     fn remove_all_decals(&mut self) {

@@ -1,6 +1,6 @@
 [package]
 name = "cstrike-client"
-description = "The cstrike-game executable: the game (cstrike-game) with no plugins built in"
+description = "The game as a program, over the engine's library"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -12,8 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-game = { package = "cstrike-game", path = "../cstrike-game" }
-cs-plugin.workspace = true
+cstrike-engine.workspace = true
 
 [build-dependencies]
 embed-resource.workspace = true

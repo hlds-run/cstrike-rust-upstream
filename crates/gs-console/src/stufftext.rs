@@ -4,11 +4,11 @@
 
 use gs_common::token;
 
-/// What the validator depends on besides the text.
+/// What the validator depends on besides the text. The original also passes everything in a
+/// single-player game (`Host_IsSinglePlayerGame`), which a server makes of its own by saying
+/// it has one player slot; this client never hosts one, so the text is always checked.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StuffPolicy {
-    /// `Host_IsSinglePlayerGame() && !cls.demoplayback`: everything passes.
-    pub single_player: bool,
     /// `cl_filterstuffcmd > 0`.
     pub filter: bool,
     /// The game directory is `tfc` (`exec` is then allowed).
@@ -33,9 +33,6 @@ fn first_at_boundary(hay: &[u8], needle: &str, before: &[u8]) -> bool {
 
 /// `true` when the server text may be executed.
 pub fn valid_stuff_text(text: &str, policy: StuffPolicy) -> bool {
-    if policy.single_player {
-        return true;
-    }
     let s = text.as_bytes();
     let argv0 = token::tokenize(text).arg(0).to_owned();
     let a0 = argv0.as_bytes();
@@ -146,7 +143,5 @@ mod tests {
         assert!(!valid_stuff_text("echo héllo\n", filter));
         assert!(!valid_stuff_text("rate 25000\n", filter));
         assert!(valid_stuff_text("spk hello\n", filter));
-        let sp = StuffPolicy { single_player: true, ..StuffPolicy::default() };
-        assert!(valid_stuff_text("connect x\n", sp));
     }
 }

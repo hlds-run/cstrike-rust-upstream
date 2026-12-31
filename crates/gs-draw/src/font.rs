@@ -27,11 +27,25 @@ struct FaceInfo {
     italic: bool,
 }
 
-/// Where a face comes from: a font file, or bytes a plugin gave ([`FontIndex::add`]).
+/// Where a face comes from: a font file, or bytes a plugin gave ([`FontIndex::add`], the plugin
+/// by its number).
 #[derive(Clone)]
 enum Source {
     File(PathBuf),
-    Memory(Arc<Face>),
+    Plugin(u32, Arc<Face>),
+}
+
+impl FaceInfo {
+    /// The face of the font file at `path`; `None` when it is none or names no family.
+    fn read(path: PathBuf) -> Option<Self> {
+        let data = std::fs::read(&path).ok()?;
+        let face = ttf_parser::Face::parse(&data, 0).ok()?;
+        let names = |id: u16| -> Vec<String> { face.names().into_iter().filter(|n| n.name_id == id).filter_map(|n| n.to_string()).collect() };
+        let families = names(ttf_parser::name_id::FAMILY);
+        let full = names(ttf_parser::name_id::FULL_NAME);
+        let (weight, italic) = (i32::from(face.weight().to_number()), face.is_italic());
+        (!families.is_empty()).then(|| Self { source: Source::File(path), families, full, weight, italic })
+    }
 }
 
 /// The installed TrueType faces (scanned once) and the face files parsed so far.
@@ -80,25 +94,25 @@ impl FontIndex {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for path in entries.flatten().map(|e| e.path()) {
                 let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-                if !matches!(ext.as_deref(), Some("ttf" | "otf")) {
-                    continue;
-                }
-                let Ok(data) = std::fs::read(&path) else { continue };
-                let Ok(face) = ttf_parser::Face::parse(&data, 0) else { continue };
-                let names = |id: u16| -> Vec<String> { face.names().into_iter().filter(|n| n.name_id == id).filter_map(|n| n.to_string()).collect() };
-                let families = names(ttf_parser::name_id::FAMILY);
-                if !families.is_empty() {
-                    let full = names(ttf_parser::name_id::FULL_NAME);
-                    faces.push(FaceInfo { source: Source::File(path), families, full, weight: i32::from(face.weight().to_number()), italic: face.is_italic() });
+                if matches!(ext.as_deref(), Some("ttf" | "otf")) {
+                    faces.extend(FaceInfo::read(path));
                 }
             }
         }
         Self { faces, parsed: HashMap::new() }
     }
 
-    /// A face from a TrueType file's bytes (not in the original: a plugin's font, which schemes
-    /// may then name), chosen over installed faces of the same family; whether it parsed.
-    pub fn add(&mut self, data: &[u8]) -> bool {
+    /// The faces of the system's font files named `files` alone (a scan reads every font
+    /// installed).
+    pub fn of_files(files: &[&str]) -> Self {
+        let dirs = font_dirs();
+        let faces = files.iter().filter_map(|name| dirs.iter().map(|d| d.join(name)).find(|p| p.is_file())).filter_map(FaceInfo::read).collect();
+        Self { faces, parsed: HashMap::new() }
+    }
+
+    /// A face from a TrueType file's bytes (not in the original: plugin `owner`'s font, which
+    /// schemes may then name), chosen over installed faces of the same family; whether it parsed.
+    pub fn add(&mut self, owner: u32, data: &[u8]) -> bool {
         let Ok(parsed) = ttf_parser::Face::parse(data, 0) else { return false };
         let names = |id: u16| -> Vec<String> { parsed.names().into_iter().filter(|n| n.name_id == id).filter_map(|n| n.to_string()).collect() };
         let (families, full) = (names(ttf_parser::name_id::FAMILY), names(ttf_parser::name_id::FULL_NAME));
@@ -107,13 +121,20 @@ impl FontIndex {
         if families.is_empty() {
             return false;
         }
-        self.faces.insert(0, FaceInfo { source: Source::Memory(Arc::new(face)), families, full, weight, italic });
+        self.faces.insert(0, FaceInfo { source: Source::Plugin(owner, Arc::new(face)), families, full, weight, italic });
         true
+    }
+
+    /// Plugin `owner`'s faces taken out; whether it had any.
+    pub fn remove(&mut self, owner: u32) -> bool {
+        let before = self.faces.len();
+        self.faces.retain(|f| !matches!(f.source, Source::Plugin(o, _) if o == owner));
+        self.faces.len() != before
     }
 
     /// A face [`FontIndex::add`] gave has `family`.
     pub fn added(&self, family: &str) -> bool {
-        self.faces.iter().any(|f| matches!(f.source, Source::Memory(_)) && f.families.iter().any(|n| n.eq_ignore_ascii_case(family)))
+        self.faces.iter().any(|f| matches!(f.source, Source::Plugin(..)) && f.families.iter().any(|n| n.eq_ignore_ascii_case(family)))
     }
 
     /// The face for `family` closest to `weight` (GDI picks the nearest weight; italic must
@@ -127,7 +148,7 @@ impl FontIndex {
             .min_by_key(|f| ((f.italic != italic) as i32 * 10_000) + (f.weight - weight).abs() * 2 + i32::from(f.weight < weight))
             .or_else(|| self.faces.iter().filter(|f| named(&f.full)).min_by_key(|f| f.italic != italic))?;
         match &best.source {
-            Source::Memory(face) => Some(Arc::clone(face)),
+            Source::Plugin(_, face) => Some(Arc::clone(face)),
             Source::File(path) => self.parsed.entry(path.clone()).or_insert_with(|| std::fs::read(path).ok().and_then(|data| Face::parse(&data, 0)).map(Arc::new)).clone(),
         }
     }

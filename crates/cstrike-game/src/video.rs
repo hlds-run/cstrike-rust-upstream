@@ -177,20 +177,27 @@ impl Video {
     }
 }
 
-/// The window's icons from the executable's icon resource 1 (`icon.rc`: a reticle with the
-/// Rust logo), where the engine sets the mod's `game.tga` after `SDL_CreateWindow`
-/// (deviations.md). The process is DPI-unaware: the caption takes 16×16, the taskbar the
-/// system's default size.
+/// The game's icon, a reticle with the Rust logo: a PNG of each size.
+const ICON: &[u8] = include_bytes!("../icon.ico");
+
+/// The window's icons, where the engine sets the mod's `game.tga` after `SDL_CreateWindow`
+/// (deviations.md). The process is DPI-unaware: the caption takes 16×16, the taskbar 32×32.
 pub fn with_app_icon(attrs: WindowAttributes) -> WindowAttributes {
     #[cfg(windows)]
-    let attrs = {
-        use winit::dpi::PhysicalSize;
-        use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
-        use winit::window::Icon;
-        let load = |size| Icon::from_resource(1, size).map_err(|err| log::warn!("window icon: {err}")).ok();
-        attrs.with_window_icon(load(Some(PhysicalSize::new(16, 16)))).with_taskbar_icon(load(None))
-    };
-    attrs
+    let attrs = winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(attrs, icon(32));
+    attrs.with_window_icon(icon(16))
+}
+
+/// The game's icon `side` pixels wide.
+fn icon(side: u8) -> Option<winit::window::Icon> {
+    // ICONDIR: six bytes, then sixteen for each image: its side at 0, its length at 8 and where
+    // it is at 12.
+    let entry = ICON.get(6..)?.chunks_exact(16).find(|e| e[0] == side)?;
+    let long = |at: usize| Some(u32::from_le_bytes(*entry.get(at..)?.first_chunk()?) as usize);
+    let png = ICON.get(long(12)?..)?.get(..long(8)?)?;
+    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.to_rgba8();
+    let (width, height) = image.dimensions();
+    winit::window::Icon::from_rgba(image.into_raw(), width, height).ok()
 }
 
 /// The CRT's `atoi`: leading white space, an optional sign, decimal digits (saturating).
@@ -212,6 +219,12 @@ pub(crate) fn crt_atoi(s: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_icon_has_the_sizes_the_window_takes() {
+        assert!(icon(16).is_some() && icon(32).is_some());
+        assert!(icon(17).is_none());
+    }
 
     fn display(sizes: &[(i32, i32)]) -> Display {
         Display { desktop: (1920, 1080), sizes: sizes.to_vec() }

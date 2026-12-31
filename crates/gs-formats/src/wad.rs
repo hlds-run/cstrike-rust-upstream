@@ -1,5 +1,7 @@
 //! WAD3 texture archives (`halflife.wad`, `cstrike.wad`, `decals.wad`, `gfx.wad`, ...).
 
+use std::collections::HashMap;
+
 use crate::FormatError;
 use crate::miptex::MipTex;
 use crate::reader::Reader;
@@ -41,6 +43,8 @@ pub struct LumpInfo {
 pub struct Wad {
     data: Vec<u8>,
     lumps: Vec<LumpInfo>,
+    /// The first lump of each name, in lower case.
+    names: HashMap<String, usize>,
 }
 
 impl Wad {
@@ -72,7 +76,11 @@ impl Wad {
             Reader::at(&data, offset, WHAT)?.bytes(len)?;
             lumps.push(LumpInfo { name, kind, compression, offset, len });
         }
-        Ok(Self { data, lumps })
+        let mut names = HashMap::with_capacity(lumps.len());
+        for (i, l) in lumps.iter().enumerate() {
+            names.entry(l.name.to_ascii_lowercase()).or_insert(i);
+        }
+        Ok(Self { data, lumps, names })
     }
 
     pub fn lumps(&self) -> &[LumpInfo] {
@@ -80,7 +88,7 @@ impl Wad {
     }
 
     pub fn find(&self, name: &str) -> Option<&LumpInfo> {
-        self.lumps.iter().find(|l| l.name.eq_ignore_ascii_case(name))
+        self.names.get(&name.to_ascii_lowercase()).map(|&i| &self.lumps[i])
     }
 
     pub fn lump_data(&self, lump: &LumpInfo) -> &[u8] {

@@ -861,6 +861,18 @@ impl Ui {
         self.schemes.len() - 1
     }
 
+    /// The default scheme (index 0) is `scheme` from now on, which every panel takes at its next
+    /// traversal (`ISchemeManager::ReloadSchemes`).
+    pub fn reload_scheme(&mut self, scheme: Scheme) {
+        if let Some(first) = self.schemes.first_mut() {
+            *first = scheme;
+        }
+        for node in self.nodes.iter_mut().flatten() {
+            node.needs_scheme = true;
+            node.needs_layout = true;
+        }
+    }
+
     /// The scheme a panel uses: its own, else its parent's, else the default (index 0).
     pub fn scheme_index(&self, id: PanelId) -> usize {
         let mut p = Some(id);

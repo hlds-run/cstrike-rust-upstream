@@ -10,6 +10,7 @@ pub mod input;
 pub mod menu;
 pub mod models;
 pub mod particleman;
+pub mod smokes;
 pub mod view;
 pub mod weapons;
 pub mod weather;

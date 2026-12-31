@@ -3,6 +3,7 @@
 
 use std::any::Any;
 
+use gs_common::token::quoted;
 use gs_vgui::controls::button::with_button;
 use gs_vgui::controls::combo_box::ComboBox;
 use gs_vgui::controls::property::{DialogHooks, NoHooks, PageHooks, PropertyDialog, PropertyPage, with_property_dialog};
@@ -275,13 +276,13 @@ impl DialogHooks for CreateServerHooks {
         let pass: String = pass.chars().take(63).collect();
         let steam = with_toggle(ui, steam_check, |t, _| t.is_selected()).unwrap_or(false);
         let cmd = format!(
-            "disconnect\nsv_lan {}\nsv_use_steam_networking {}\nsetmaster enable\nmaxplayers {}\nsv_password \"{}\"\nhostname \"{}\"\ncd fadeout\nmap {}\n",
+            "disconnect\nsv_lan {}\nsv_use_steam_networking {}\nsetmaster enable\nmaxplayers {}\nsv_password {}\nhostname {}\ncd fadeout\nmap {}\n",
             i32::from(!steam),
             i32::from(steam),
             maxplayers,
-            pass,
-            host_name,
-            map
+            quoted(&pass),
+            quoted(&host_name),
+            quoted(&map)
         );
         let mut h = self.host.borrow_mut();
         h.client_cmd(&cmd);

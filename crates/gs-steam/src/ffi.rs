@@ -1,5 +1,4 @@
-//! The Steamworks flat API of `steam_api64.dll`, loaded at run time. With
-//! `gs-voicecodec/src/ffi.rs`, the only place in the workspace that calls foreign code.
+//! The Steamworks flat API of `steam_api64.dll`, loaded at run time.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
@@ -19,7 +18,6 @@ type LoggedOnFn = unsafe extern "C" fn(*mut c_void) -> bool;
 type UserVoidFn = unsafe extern "C" fn(*mut c_void);
 type AvailableVoiceFn = unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32, u32) -> i32;
 type GetVoiceFn = unsafe extern "C" fn(*mut c_void, bool, *mut c_void, u32, *mut u32, bool, *mut c_void, u32, *mut u32, u32) -> i32;
-type DecompressVoiceFn = unsafe extern "C" fn(*mut c_void, *const c_void, u32, *mut c_void, u32, *mut u32, u32) -> i32;
 
 /// `ISteamUser` accessors by SDK generation, newest first (`SteamUser023` is the engine's).
 const USER_ACCESSORS: [&[u8]; 4] = [b"SteamAPI_SteamUser_v023\0", b"SteamAPI_SteamUser_v022\0", b"SteamAPI_SteamUser_v021\0", b"SteamAPI_SteamUser_v020\0"];
@@ -38,7 +36,6 @@ pub struct SteamApi {
     stop_voice: UserVoidFn,
     available_voice: AvailableVoiceFn,
     get_voice: GetVoiceFn,
-    decompress_voice: DecompressVoiceFn,
     /// Keeps the function pointers above valid; dropped last.
     lib: Library,
 }
@@ -100,7 +97,6 @@ impl SteamApi {
                 stop_voice: symbol(&lib, b"SteamAPI_ISteamUser_StopVoiceRecording\0")?,
                 available_voice: symbol(&lib, b"SteamAPI_ISteamUser_GetAvailableVoice\0")?,
                 get_voice: symbol(&lib, b"SteamAPI_ISteamUser_GetVoice\0")?,
-                decompress_voice: symbol(&lib, b"SteamAPI_ISteamUser_DecompressVoice\0")?,
                 lib,
             })
         }
@@ -168,15 +164,6 @@ impl SteamApi {
         // (null with 0 when no uncompressed copy is requested).
         let r = unsafe { (self.get_voice)(self.user, true, out.as_mut_ptr().cast(), size, &mut written, want, udst, usize_, &mut uncomp_written, rate) };
         (r, written, uncomp_written)
-    }
-
-    /// `ISteamUser::DecompressVoice` into `out` (16-bit mono at `rate`): `(EVoiceResult, bytes)`.
-    pub fn decompress_voice(&self, data: &[u8], out: &mut [u8], rate: u32) -> (i32, u32) {
-        let mut written = 0u32;
-        let (len, size) = (u32::try_from(data.len()).unwrap_or(u32::MAX), u32::try_from(out.len()).unwrap_or(u32::MAX));
-        // SAFETY: as in `initiate`; both buffers are valid for the sizes passed.
-        let r = unsafe { (self.decompress_voice)(self.user, data.as_ptr().cast(), len, out.as_mut_ptr().cast(), size, &mut written, rate) };
-        (r, written)
     }
 
     /// `SteamAPI_RunCallbacks`.

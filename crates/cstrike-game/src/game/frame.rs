@@ -1,10 +1,24 @@
-//! The host frame: the rate limiter, `_Host_Frame`'s tick, the screen update with its swap
-//! and `gl_lowlatency` throttle, the profiling cvars, and screenshots.
+//! The host frame: its rate, `_Host_Frame`'s tick, the screen update, the profiling cvars, and
+//! screenshots.
 
 use super::*;
+use super::clock::Step;
+use super::script::Act;
 
-/// How many frames a windowless run lets the GPU be behind (a swap chain's default latency).
-const OFFSCREEN_LATENCY: u64 = 2;
+/// `gl_texturemode` and `r_prefertexturefiltering` as their change hooks last saw them.
+#[derive(Debug)]
+pub(super) struct Filtering {
+    mode: String,
+    preferred: f32,
+}
+
+impl Default for Filtering {
+    /// Empty: the first frame applies `gl_texturemode` with the configured `gl_ansio`, as
+    /// config.cfg's `Cvar_Set` of it does.
+    fn default() -> Self {
+        Filtering { mode: String::new(), preferred: 1.0 }
+    }
+}
 
 impl Running {
     /// `Host_FilterTime`'s rate: `fps_max`, 31 while connecting, at least 0.5, at most 100
@@ -33,49 +47,28 @@ impl Running {
         fps
     }
 
-    /// `CEngine::Frame` → `Host_FilterTime`: `realtime` advances by the loop's elapsed time
-    /// (scaled) on every iteration; `true` when a host frame runs, with `frametime` set.
-    pub(super) fn filter_time(&mut self) -> bool {
-        let now = Instant::now();
-        let dt = (now - self.last_loop).as_secs_f64();
-        self.last_loop = now;
-        let timescale = f64::from(self.client.sys_timescale());
-        // host_framerate fixes the step in single player and in demo playback: no limiter.
+    /// How the host frames step now: `host_framerate` fixes the step in single player and in
+    /// demo playback, without the limiter.
+    fn step(&self) -> Step {
         let framerate = f64::from(self.console.cvars.value("host_framerate"));
-        if framerate > 0.0 && (self.client.protocol().maxclients == 1 || self.client.demo_playing())
-        {
-            self.realtime += timescale * framerate;
-            self.frametime = timescale * framerate;
-            return true;
+        if framerate > 0.0 && (self.client.protocol().maxclients == 1 || self.client.demo_playing()) {
+            Step::Fixed(framerate)
+        } else if self.client.demo.timedemo() {
+            Step::Free
+        } else {
+            Step::Limited(self.host_fps())
         }
-        self.realtime += dt * timescale;
-        if !self.client.demo.timedemo()
-            && self.realtime - self.oldrealtime < timescale / (self.host_fps() + 0.5)
-        {
-            return false;
-        }
-        self.frametime = (self.realtime - self.oldrealtime).min(0.25);
-        self.oldrealtime = self.realtime;
-        true
     }
 
-    /// When the next loop iteration is due: an inactive app waits up to 20 ms (input wakes it
-    /// sooner); an active one spins, here until the limiter would let the next frame through.
+    /// `CEngine::Frame` → `Host_FilterTime`: whether this loop iteration is a host frame.
+    pub(super) fn filter_time(&mut self) -> bool {
+        let (timescale, step) = (f64::from(self.client.sys_timescale()), self.step());
+        self.clock.filter(Instant::now(), timescale, step)
+    }
+
+    /// When the next loop iteration is due.
     pub(super) fn next_loop(&self) -> Instant {
-        if !self.active_app {
-            return self.last_loop + Duration::from_millis(20);
-        }
-        let timescale = f64::from(self.client.sys_timescale());
-        let framerate = self.console.cvars.value("host_framerate");
-        if self.client.demo.timedemo()
-            || framerate > 0.0
-                && (self.client.protocol().maxclients == 1 || self.client.demo_playing())
-            || timescale <= 0.0
-        {
-            return self.last_loop;
-        }
-        let due = timescale / (self.host_fps() + 0.5) - (self.realtime - self.oldrealtime);
-        self.last_loop + Duration::from_secs_f64((due / timescale).max(0.0))
+        self.clock.next_loop(self.active_app, f64::from(self.client.sys_timescale()), self.step())
     }
 
     /// `CL_CreateMove` for this frame into the client's next command. The view turns every
@@ -93,7 +86,7 @@ impl Running {
         let default_fov = cvars.value("default_fov") as i32;
         let params = MoveParams {
             cvars,
-            frametime: self.frametime as f32,
+            frametime: self.clock.frametime as f32,
             active: self.client.state() == State::Active,
             maxspeed: cd.maxspeed(),
             health: self.hud.health(),
@@ -139,7 +132,7 @@ impl Running {
                 .is_some_and(|t| t.fraction >= 1.0 && !t.startsolid)
         };
         let player = cs_plugin::DriveIn {
-            realtime: self.realtime,
+            realtime: self.clock.realtime,
             frametime: dt,
             map: map.strip_suffix(".bsp").unwrap_or(map),
             origin: sim.origin,
@@ -157,17 +150,7 @@ impl Running {
             server: self.client.netchan().map(|c| c.remote),
             clear: &clear,
         };
-        let host = cs_plugin::Host {
-            window: &self.window,
-            device: &self.gpu.device,
-            queue: &self.gpu.queue,
-            format: self.config.format,
-            fs: &self.fs,
-            size: self.vid,
-            cvars: &self.console.cvars,
-            localize: &self.screen.localize,
-            commands: &self.plugin_commands,
-        };
+        let host = self.output.plugin_host(&self.fs, &self.console, &self.screen.localize, &self.plugin_commands);
         let Some(drive) = self.plugins.drive(&host, &player) else {
             let cmd = &self.client.next_cmd;
             let mut own = cs_plugin::DriveCommand {
@@ -206,68 +189,21 @@ impl Running {
 
     fn tick(&mut self, event_loop: &ActiveEventLoop) {
         // host_frametime from Host_FilterTime (filter_time ran first).
-        let dt = self.frametime;
+        let dt = self.clock.frametime;
+        let t = self.clock.realtime;
         self.engine.frametime = dt;
-        self.engine.realtime = self.realtime;
+        self.engine.realtime = t;
         // SCR_CalcRefdef: viewsize's value is forced back to 120 (the string stays).
         self.console.cvars.set_value_only("viewsize", 120.0);
-        let t = self.realtime;
-        self.in_game_time = self.in_game_since.map(|since| t - since);
-        while let (Some(&(at, pitch, yaw)), Some(now)) = (self.looks.first(), self.in_game_time)
-            && now >= at
-        {
+        if let Some((pitch, yaw)) = self.script.look(t) {
             self.angles = Vec3::new(pitch, yaw, 0.0);
-            self.looks.remove(0);
         }
-        // Console input: the terminal, then scripted commands and +command holds.
+        // Console input: the terminal, then the script.
         while let Ok(line) = self.terminal.try_recv() {
             self.console.add_text(&format!("{line}\n"));
         }
-        if let Some(since) = self.in_game_since {
-            if t >= self.next_command_at && !self.commands.is_empty() {
-                let cmd = self.commands.remove(0);
-                log::info!("console: {cmd}");
-                self.console.add_text(&format!("{cmd}\n"));
-                self.next_command_at = t + 1.0;
-            }
-            let t = t - since;
-            for (command, from, to, phase) in &mut self.holds {
-                if *phase == 0 && t >= *from {
-                    self.console.add_text(&format!("+{command}\n"));
-                    *phase = 1;
-                }
-                if *phase == 1 && t >= *to {
-                    self.console.add_text(&format!("-{command}\n"));
-                    *phase = 2;
-                }
-            }
-            while let Some(&(at, key)) = self.keys.first()
-                && t >= at
-            {
-                self.keys.remove(0);
-                log::info!("key: {}", gs_console::keys::key_name(key));
-                // As `window_event`: the engine's Key_Event, then vgui2's KEYDOWN/KEYUP.
-                let vcode = gameui_host::engine_key_to_vgui(i32::from(key));
-                for down in [true, false] {
-                    self.key_input(key, down, false);
-                    self.vgui_input
-                        .key(&mut self.gameui.ui, vcode, KeyCode::Fn, down);
-                }
-            }
-            while let Some(&(at, ch)) = self.typed.first()
-                && t >= at
-            {
-                self.typed.remove(0);
-                log::info!("type: {ch:?}");
-                self.text_input(ch.encode_utf8(&mut [0; 4]));
-            }
-            while let Some(&(at, x, y, button)) = self.clicks.first()
-                && t >= at
-            {
-                self.clicks.remove(0);
-                log::info!("mouse: {button:?} at {x},{y}");
-                self.scripted_mouse(x, y, button);
-            }
+        for act in self.script.input(t) {
+            self.act(act);
         }
         // _Host_Frame: SystemWrapper_RunFrame, CL_CheckClientState, Cbuf_Execute, HUD think,
         // CL_Move, then packets.
@@ -316,7 +252,7 @@ impl Running {
         let next_sequence = self.client.netchan().map_or(0, |chan| chan.outgoing_sequence);
         let buttons = self.client.next_cmd.buttons;
         self.client.move_sequence = self.plugins.move_sequence(next_sequence, buttons);
-        // Not in the original: a plugin's fake lag holds this frame's command back.
+        // Not in the original: a plugin may hold this frame's command back.
         self.client.choke = self.plugins.choke(&self.console.cvars);
         self.client.zero_msec = self.plugins.zero_msec(&self.console.cvars);
         self.client.move_new_commands = self.plugins.move_new_commands(&self.console.cvars);
@@ -349,17 +285,7 @@ impl Running {
         });
         // The plugins' frame, with the game's connection as this frame left it.
         {
-            let host = cs_plugin::Host {
-                window: &self.window,
-                device: &self.gpu.device,
-                queue: &self.gpu.queue,
-                format: self.config.format,
-                fs: &self.fs,
-                size: self.vid,
-                cvars: &self.console.cvars,
-                localize: &self.screen.localize,
-                commands: &self.plugin_commands,
-            };
+            let host = self.output.plugin_host(&self.fs, &self.console, &self.screen.localize, &self.plugin_commands);
             let connected = self.client.state() >= State::Connected;
             let sim = self.client.sim();
             let player =
@@ -388,18 +314,8 @@ impl Running {
                 seen: &seen,
             };
             self.plugins.frame(&host, &frame);
-            // The images plugins draw the world with instead, then told to all.
-            let images = self.plugins.world_images(&self.console.cvars);
-            for image in &images {
-                match image {
-                    cs_plugin::WorldImage::Texture { index, image, .. } => self.renderer.replace_world_texture(*index, image),
-                    cs_plugin::WorldImage::Sky(faces) => self.renderer.replace_sky(faces),
-                }
-            }
-            if !images.is_empty() {
-                self.plugins.world_images_shown(&host, &images);
-            }
         }
+        self.plugin_world_images();
         self.drain_module_log();
         if self.client.take_connection_problem() {
             self.nprint
@@ -411,6 +327,9 @@ impl Running {
         // update); the effect cvars and r_decals as they stand now.
         self.effects
             .set_time(self.client.time(), self.client.old_time());
+        self.client_events
+            .smokes
+            .run(self.client.time(), t, self.paused);
         {
             let cv = &self.console.cvars;
             let c = &mut self.effects.cvars;
@@ -444,7 +363,7 @@ impl Running {
         // writes.
         if self.client.state() >= gs_client::State::Connecting {
             let maxclients = i32::from(self.client.protocol().maxclients);
-            let center = self.window_center();
+            let center = self.output.window_center();
             let (effect, ideal) = self.input.cam.think(
                 &self.console.cvars,
                 maxclients,
@@ -469,26 +388,37 @@ impl Running {
             audio.voice_idle(&self.console, dt as f32);
         }
         self.voice_output();
-        while let Some((at, _)) = self.launch_shots.first()
-            && t >= *at
-        {
-            let (_, path) = self.launch_shots.remove(0);
-            self.pending_shots.push(path);
-        }
-        if let Some(since) = self.in_game_since {
-            while let Some((at, _)) = self.shots.first()
-                && t - since >= *at
-            {
-                let (_, path) = self.shots.remove(0);
-                self.pending_shots.push(path);
-            }
-            if self.quit_after.is_some_and(|q| t - since >= q) {
-                self.quit = true;
-            }
-        }
+        self.tell_plugins();
+        self.pending_shots.extend(self.script.shots(t));
+        self.quit |= self.script.quits(t);
         if self.quit {
             self.shutdown();
             event_loop.exit();
+        }
+    }
+
+    /// An act of the script, as the window's events and the terminal bring the player's.
+    fn act(&mut self, act: Act) {
+        match act {
+            Act::Console(text) => self.console.add_text(&text),
+            Act::Key(key) => {
+                log::info!("key: {}", gs_console::keys::key_name(key));
+                // As `window_event`: the engine's Key_Event, then vgui2's KEYDOWN/KEYUP.
+                let vcode = gameui_host::engine_key_to_vgui(i32::from(key));
+                for down in [true, false] {
+                    self.key_input(key, down, false);
+                    self.vgui_input
+                        .key(&mut self.gameui.ui, vcode, KeyCode::Fn, down);
+                }
+            }
+            Act::Type(ch) => {
+                log::info!("type: {ch:?}");
+                self.text_input(ch.encode_utf8(&mut [0; 4]));
+            }
+            Act::Mouse(x, y, button) => {
+                log::info!("mouse: {button:?} at {x},{y}");
+                self.scripted_mouse(x, y, button);
+            }
         }
     }
 
@@ -500,8 +430,8 @@ impl Running {
     pub(super) fn shutdown(&mut self) {
         // Sys_ShutdownGame: IN_DeactivateMouse before Host_Shutdown.
         self.input.mouse_active = false;
-        self.mouse_parms.deactivate();
-        if !self.hidden {
+        self.mouse.parms.deactivate();
+        if !self.output.hidden {
             // Host_WriteConfiguration's registry side: `rate`, and the name unless a placeholder.
             crate::registry::set_steam_string("Rate", self.console.cvars.string("rate"));
             let name = self.console.cvars.string("name");
@@ -531,10 +461,10 @@ impl Running {
         self.voice_output();
         self.client.disconnect("quit");
         self.client.demo_shutdown();
-        self.plugins.shutdown();
+        self.end_plugins();
         let (hud, mut eng) = self.hud_host();
         hud.shutdown(&mut eng);
-        if !self.hidden {
+        if !self.output.hidden {
             let mut loader = hud_host::Loader {
                 renderer: &mut self.renderer,
                 fs: &self.fs,
@@ -565,8 +495,8 @@ impl Running {
     /// (render.md §A.13.3).
     fn texture_mode_hooks(&mut self) {
         let prefer = self.console.cvars.value("r_prefertexturefiltering");
-        if prefer != self.applied_prefer_filtering {
-            self.applied_prefer_filtering = prefer;
+        if prefer != self.filtering.preferred {
+            self.filtering.preferred = prefer;
             let mode = if prefer == 0.0 {
                 "GL_NEAREST"
             } else {
@@ -575,10 +505,10 @@ impl Running {
             self.console.cvars.direct_set("gl_texturemode", mode);
         }
         let name = self.console.cvars.string("gl_texturemode");
-        if name == self.applied_texture_mode {
+        if name == self.filtering.mode {
             return;
         }
-        self.applied_texture_mode = name.to_owned();
+        self.filtering.mode = name.to_owned();
         let Some(mode) = TextureMode::from_name(name) else {
             notify::con_printf("bad filter name\n");
             return;
@@ -591,7 +521,7 @@ impl Running {
             self.console
                 .cvars
                 .direct_set("r_prefertexturefiltering", "0");
-            self.applied_prefer_filtering = 0.0;
+            self.filtering.preferred = 0.0;
         }
     }
 
@@ -602,6 +532,7 @@ impl Running {
         let t1 = Instant::now();
         // No local server: SV_Frame's two stamps are back to back.
         let t2 = Instant::now();
+        self.tend_plugins();
         self.tick(event_loop);
         let t3 = Instant::now();
         self.texture_mode_hooks();
@@ -609,9 +540,9 @@ impl Running {
         let t4 = Instant::now();
         self.effects.decay_lights();
         let end = Instant::now();
-        self.host_speeds([self.speeds_prev_end, t1, t2, t3, t4, end]);
-        self.speeds_prev_end = end;
-        self.client.end_frame(self.realtime as f32, false);
+        self.host_speeds([self.clock.speeds_prev_end, t1, t2, t3, t4, end]);
+        self.clock.speeds_prev_end = end;
+        self.client.end_frame(self.clock.realtime as f32, false);
     }
 
     /// `host_speeds`: the frame's stamps as milliseconds, from the previous frame's end
@@ -650,23 +581,9 @@ impl Running {
         if self.console.cvars.value("host_profile") == 0.0 {
             return;
         }
-        self.profile.0 += 1;
-        self.profile.1 += elapsed.as_secs_f64();
-        if self.profile.0 >= 1000 {
-            let avg = (self.profile.1 * 1000.0 / f64::from(self.profile.0)) as i32;
-            self.profile = (0, 0.0);
+        if let Some(avg) = self.clock.profiled(elapsed) {
             notify::con_printf(&format!("host_profile: {:2} clients {avg:2} msec\n", 0));
         }
-    }
-
-    /// `GetWindowCenterX/Y`: the window's client area centre in screen coordinates.
-    fn window_center(&self) -> (i32, i32) {
-        let pos = self.window.inner_position().unwrap_or_default();
-        let size = self.window.inner_size();
-        (
-            pos.x + size.width as i32 / 2,
-            pos.y + size.height as i32 / 2,
-        )
     }
 
     /// `V_CheckGamma`'s per-frame twin (`sub_10232360`, at the top of `SCR_UpdateScreen`): in
@@ -698,113 +615,31 @@ impl Running {
 
     fn draw(&mut self) {
         self.check_gamma();
-        let size = self.vid;
-        if let Some(offscreen) = &self.offscreen {
+        let size = self.output.vid;
+        if let Some(offscreen) = &self.output.offscreen {
             // Windowless: the same frame into an invisible target, nothing presented.
             let target = offscreen.create_view(&Default::default());
-            let frame_scene = self.build_scene();
-            self.renderer.render(
-                &target,
-                size,
-                &frame_scene.view,
-                &frame_scene.scene,
-                frame_scene.inset(),
-            );
+            let frame = self.build_scene();
+            self.renderer.render(&target, size, &frame.view, &frame.scene, frame.inset());
             self.draw_plugin_overlay(&target, size);
-            self.take_screenshots(&frame_scene);
-            self.offscreen_frame_latency();
+            self.take_screenshots(&frame);
+            self.output.offscreen_frame_latency();
             return;
         }
-        // SCR_UpdateScreen is skipped while the window is minimised (the host frame still runs).
-        if self.window.is_minimized() == Some(true) {
+        let Some(image) = self.output.window_frame(&self.console.cvars) else {
+            self.skip_scene();
             return;
-        }
-        // GL_BeginRendering: a changed (int)gl_vsync → SDL_GL_SetSwapInterval(gl_vsync > 0).
-        let vsync = self.console.cvars.value("gl_vsync");
-        if vsync as i32 != self.swap_interval {
-            self.swap_interval = vsync as i32;
-            self.config.present_mode =
-                present_mode_for(&self.surface, &self.gpu.adapter, i32::from(vsync > 0.0));
-            self.surface.configure(&self.gpu.device, &self.config);
-        }
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.gpu.device, &self.config);
-                return;
-            }
-            _ => return,
         };
-        let target = frame.texture.create_view(&Default::default());
-        let frame_scene = self.build_scene();
-        match &self.fbo {
-            // GL_EndRendering: the mode-sized FBO into the letterbox rectangle of the window.
-            Some((fbo, present)) => {
-                let fbo_view = fbo.create_view(&Default::default());
-                self.renderer.render(
-                    &fbo_view,
-                    size,
-                    &frame_scene.view,
-                    &frame_scene.scene,
-                    frame_scene.inset(),
-                );
-                let window = (self.config.width as i32, self.config.height as i32);
-                let (rect, scale) = gs_render::present::letterbox(
-                    (size.0 as i32, size.1 as i32),
-                    window,
-                    self.keep_aspect(),
-                );
-                self.letterbox_scale = scale;
-                present.draw(&self.gpu.device, &self.gpu.queue, &fbo_view, &target, rect);
-                // `letterbox` gives corners; the page is placed by position and size.
-                let [x0, y0, x1, y1] = rect;
-                self.place_motd_page(Some((x0, y0, x1 - x0, y1 - y0)));
-            }
-            None => {
-                self.renderer.render(
-                    &target,
-                    size,
-                    &frame_scene.view,
-                    &frame_scene.scene,
-                    frame_scene.inset(),
-                );
-                self.place_motd_page(None);
-            }
-        }
-        self.draw_plugin_overlay(&target, (self.config.width, self.config.height));
-        // GL_EndRendering: the swap, timed for gl_lowlatency.
-        let t0 = self.start.elapsed().as_secs_f64() * 1000.0;
-        let frame_ms = if t0 > self.last_swap_end_ms {
-            t0 - self.last_swap_end_ms
-        } else {
-            0.0
-        };
-        self.window.pre_present_notify();
-        self.gpu.queue.present(frame);
-        let t1 = self.start.elapsed().as_secs_f64() * 1000.0;
-        if self.console.cvars.value("gl_lowlatency") > 0.0 {
-            self.low_latency_throttle(t0, t1, frame_ms);
-        }
-        self.last_swap_end_ms = t1;
-        self.take_screenshots(&frame_scene);
-    }
-
-    /// A windowless frame waits, as a swap chain's would, while the GPU is more than
-    /// [`OFFSCREEN_LATENCY`] frames behind: else a CPU outrunning it queues frames, and what they
-    /// hold, without end.
-    fn offscreen_frame_latency(&mut self) {
-        let (submitted, done) = &mut self.offscreen_frames;
-        *submitted += 1;
-        let finished = std::sync::Arc::clone(done);
-        self.gpu.queue.on_submitted_work_done(move || {
-            finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        });
-        if *submitted - done.load(std::sync::atomic::Ordering::Relaxed) > OFFSCREEN_LATENCY
-            && let Err(e) = self.gpu.device.poll(wgpu::PollType::wait_indefinitely())
-        {
-            log::warn!("offscreen frame wait: {e}");
-        }
+        let target = image.texture.create_view(&Default::default());
+        let frame = self.build_scene();
+        // GL_EndRendering: a mode-sized FBO goes into the letterbox rectangle of the window.
+        let fbo = self.output.fbo.as_ref().map(|(fbo, _)| fbo.create_view(&Default::default()));
+        self.renderer.render(fbo.as_ref().unwrap_or(&target), size, &frame.view, &frame.scene, frame.inset());
+        let letterbox = fbo.and_then(|picture| self.output.present_fbo(&picture, &target, &self.console.cvars));
+        self.place_motd_page(letterbox);
+        self.draw_plugin_overlay(&target, (self.output.config.width, self.output.config.height));
+        self.output.swap(image, self.clock.start, &self.console.cvars);
+        self.take_screenshots(&frame);
     }
 
     /// What the plugins draw over the frame; one that takes or gives back the mouse does so at
@@ -812,17 +647,7 @@ impl Running {
     fn draw_plugin_overlay(&mut self, target: &wgpu::TextureView, size: (u32, u32)) {
         let chat_open = self.chat.is_open();
         let cursor = self.plugins.wants_cursor(chat_open);
-        let host = cs_plugin::Host {
-            window: &self.window,
-            device: &self.gpu.device,
-            queue: &self.gpu.queue,
-            format: self.config.format,
-            fs: &self.fs,
-            size: self.vid,
-            cvars: &self.console.cvars,
-            localize: &self.screen.localize,
-            commands: &self.plugin_commands,
-        };
+        let host = self.output.plugin_host(&self.fs, &self.console, &self.screen.localize, &self.plugin_commands);
         self.plugins.overlay(&host, target, size);
         if self.plugins.wants_cursor(chat_open) != cursor {
             self.sync_menu_cursor();
@@ -838,7 +663,7 @@ impl Running {
             return;
         }
         let covered = self.gameui.is_game_ui_active() || self.gameui.is_console_visible();
-        let (vw, vh) = (self.vid.0.max(1) as i32, self.vid.1.max(1) as i32);
+        let (vw, vh) = (self.output.vid.0.max(1) as i32, self.output.vid.1.max(1) as i32);
         let page = if self
             .plugins
             .replaces(cs_client::hud::HudElement::TextWindow)
@@ -859,50 +684,6 @@ impl Running {
         if rect.is_none() && self.page_focus {
             self.engine.motd.focus_game();
         }
-    }
-
-    /// `gl_lowlatency` after the swap (engine-video.md §5.3.8): wait for the GPU, then grow the
-    /// post-swap sleep by 0.1 ms while more than `maxslop` of the vblank interval goes unused
-    /// and cut it by 1 ms when less than `minslop` is left, and sleep that long.
-    fn low_latency_throttle(&mut self, t0: f64, t1: f64, frame_ms: f64) {
-        // glFinish.
-        if let Err(e) = self.gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
-            log::debug!("gl_lowlatency wait: {e}");
-        }
-        // SDL_GetCurrentDisplayMode(0): the primary display's whole-hertz rate, else 60.
-        let hz = self
-            .window
-            .primary_monitor()
-            .and_then(|m| m.refresh_rate_millihertz())
-            .map_or(0, |mhz| mhz / 1000);
-        let vblank = 1.0 / f64::from(if hz > 1 { hz } else { 60 }) * 1000.0;
-        let cv = &self.console.cvars;
-        let (minslop, maxslop) = (
-            f64::from(cv.value("gl_lowlatency_minslop_ms")),
-            f64::from(cv.value("gl_lowlatency_maxslop_ms")),
-        );
-        let mut slop = (vblank - frame_ms).max(0.0);
-        if t1 - t0 <= slop {
-            slop = (t1 - t0).max(0.0);
-        }
-        if slop > maxslop {
-            self.throttle_ms += 0.1;
-        } else if slop < minslop {
-            self.throttle_ms -= 1.0;
-        }
-        let cap = (vblank - minslop).max(0.0);
-        self.throttle_ms = if self.throttle_ms > cap {
-            cap
-        } else {
-            self.throttle_ms.max(0.0)
-        };
-        if cv.value("gl_lowlatency_debugoutput") > 0.0 {
-            notify::con_printf(&format!(
-                "gl_lowlatency: VBlank Interval: {vblank:.2} Frame Time: {frame_ms:.2}, Slop: {slop:.2} Throttle:{:.2}\n",
-                self.throttle_ms
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(self.throttle_ms as u64));
     }
 
     fn take_screenshots(&mut self, frame_scene: &FrameScene) {
@@ -939,19 +720,14 @@ impl Running {
     /// The picture `VID_TakeSnapshot` / `SCR_ScreenShot_f` read back: the presented window
     /// (the letterboxed FBO in fullscreen), else the frame at `vid`.
     fn capture_window(&mut self, frame: &FrameScene) -> Result<gs_assets::RgbaImage> {
-        Ok(match &self.fbo {
+        Ok(match &self.output.fbo {
             Some((_, present)) => {
-                let window = (self.config.width, self.config.height);
-                let (rect, _) = gs_render::present::letterbox(
-                    (self.vid.0 as i32, self.vid.1 as i32),
-                    (window.0 as i32, window.1 as i32),
-                    self.keep_aspect(),
-                );
+                let (rect, _) = self.output.letterbox(&self.console.cvars);
                 capture::capture_presented(
                     &mut self.renderer,
                     present,
-                    self.vid,
-                    window,
+                    self.output.vid,
+                    (self.output.config.width, self.output.config.height),
                     rect,
                     &frame.view,
                     &frame.scene,
@@ -960,7 +736,7 @@ impl Running {
             }
             None => capture::capture(
                 &mut self.renderer,
-                self.vid,
+                self.output.vid,
                 &frame.view,
                 &frame.scene,
                 frame.inset(),
@@ -976,7 +752,7 @@ impl Running {
         frame: &FrameScene,
     ) -> Result<()> {
         use crate::engine_cmds::CaptureOp;
-        let size = self.vid;
+        let size = self.output.vid;
         match op {
             CaptureOp::Snapshot(name) => {
                 let path = self.fs.write_path(&name, PathId::GameConfig)?;
@@ -1023,9 +799,9 @@ impl Running {
                     })
                     .collect();
                 capture::render_views(&mut self.renderer, size, &[], &frame.scene)?;
-                let t0 = self.start.elapsed().as_secs_f64() as f32;
+                let t0 = self.clock.start.elapsed().as_secs_f64() as f32;
                 capture::render_views(&mut self.renderer, size, &views, &frame.scene)?;
-                let dt = self.start.elapsed().as_secs_f64() as f32 - t0;
+                let dt = self.clock.start.elapsed().as_secs_f64() as f32 - t0;
                 notify::con_printf(&format!(
                     "{:.6} seconds ({:.6} fps)\n",
                     f64::from(dt),
@@ -1037,7 +813,7 @@ impl Running {
     }
 
     fn screenshot(&mut self, frame: &FrameScene, path: &std::path::Path) -> Result<()> {
-        let size = self.vid;
+        let size = self.output.vid;
         let image = capture::capture(
             &mut self.renderer,
             size,

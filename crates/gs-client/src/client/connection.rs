@@ -10,7 +10,7 @@ use gs_net::oob::{self, OobReply};
 
 use super::{
     CMD_SLOTS, Client, ClientEvent, DEFAULT_PORT, MAX_CONNECT_RETRIES, State, UiEvent,
-    string_to_adr, string_to_adr_no_port, sys_float_time,
+    numeric_adr, string_to_adr, sys_float_time,
 };
 use crate::auth::cdkey_hash;
 
@@ -209,7 +209,7 @@ impl Client {
         // NET_StringToAdr: the old address stays on failure; "localhost" zeroes it.
         if adr.eq_ignore_ascii_case("localhost") {
             self.mcast_listen_adr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
-        } else if let Some(parsed) = string_to_adr_no_port(adr) {
+        } else if let Some(parsed) = numeric_adr(adr) {
             self.mcast_listen_adr = parsed;
         }
         if !self.mcast_listen_adr.ip().is_multicast() {
@@ -435,6 +435,9 @@ impl Client {
                         extended: false,
                     });
                     self.disconnect("Invalid command separator in redirect server name");
+                } else if numeric_adr(&addr).is_none() {
+                    self.print("Redirected to invalid server\n".into());
+                    self.disconnect("Redirected to invalid server");
                 } else {
                     let command = format!("connect {addr}\n");
                     self.events.push_back(ClientEvent::AddText(

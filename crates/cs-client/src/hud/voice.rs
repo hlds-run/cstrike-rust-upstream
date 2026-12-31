@@ -150,9 +150,10 @@ impl VoiceStatus {
         }
     }
 
-    /// The players whose label shows (talking), by index.
-    pub(super) fn speakers(&self) -> Vec<usize> {
-        self.labels.iter().filter(|l| l.visible && l.client >= 0).map(|l| l.client as usize + 1).collect()
+    /// The players whose label shows (talking), by index; those muted left out, whose voice the
+    /// server sends a moment more, until it has the new list.
+    pub(super) fn speakers(&self, eng: &dyn HudEngine) -> Vec<usize> {
+        self.labels.iter().filter(|l| l.visible && l.client >= 0 && !self.is_blocked(l.client + 1, eng)).map(|l| l.client as usize + 1).collect()
     }
 
     /// The local player's microphone is open (its icon shows).

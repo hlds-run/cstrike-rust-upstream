@@ -68,7 +68,7 @@ pub trait ConsoleHost {
     fn hud_command_ran(&mut self, _name: &str) {}
     /// Not in the original: a command the player runs that would go to the server (`say`),
     /// taken by the host instead (a plugin's); whether it was.
-    fn takes_forward(&mut self, _args: &Args) -> bool {
+    fn takes_forward(&mut self, _console: &Console, _args: &Args) -> bool {
         false
     }
 }
@@ -102,6 +102,8 @@ struct Command {
     name: String,
     flags: u32,
     handler: Handler,
+    /// The plugin that has it ([`Console::owned_by`]).
+    owner: Option<u32>,
 }
 
 /// Engine commands registered before the client DLL (`Host_InitCommands`, `Cmd_Init`, `Con_Init`,
@@ -281,6 +283,8 @@ pub struct Console {
     shift_down: bool,
     /// Keys whose press reached the bindings and that have not been released since.
     held: [bool; 256],
+    /// The plugin whose commands and cvars are being registered.
+    owner: Option<u32>,
 }
 
 impl Console {
@@ -299,6 +303,7 @@ impl Console {
             changed: Vec::new(),
             shift_down: false,
             held: [false; 256],
+            owner: None,
         };
         console.cvars.register("cl_filterstuffcmd", "0", cvar_flags::ARCHIVE | cvar_flags::PRIVILEGED);
         console.cvars.register("developer", "0", cvar_flags::FILTERSTUFFTEXT);
@@ -342,8 +347,48 @@ impl Console {
             let key = name.to_ascii_lowercase();
             self.commands.iter().position(|c| c.name.to_ascii_lowercase() > key).unwrap_or(self.commands.len())
         };
-        self.commands.insert(at, Command { name: name.to_owned(), flags, handler });
+        self.commands.insert(at, Command { name: name.to_owned(), flags, handler, owner: self.owner });
         true
+    }
+
+    /// Not in the original: what `register` registers is plugin `owner`'s (a number its host
+    /// has for it) and goes with it ([`Console::disown`]).
+    pub fn owned_by<R>(&mut self, owner: u32, register: impl FnOnce(&mut Console) -> R) -> R {
+        let outer = self.owner.replace(owner);
+        let result = register(self);
+        self.owner = outer;
+        result
+    }
+
+    /// Plugin `owner`'s commands and cvars taken out.
+    pub fn disown(&mut self, owner: u32) {
+        self.commands.retain(|c| c.owner != Some(owner));
+        self.cvars.remove_owned(owner);
+    }
+
+    /// What the player set of plugin `owner`'s cvars: the names and values of those not at their
+    /// defaults, for its next copy ([`Console::give_back`]).
+    pub fn set_of(&self, owner: u32) -> Vec<(String, String)> {
+        self.cvars.set_of(owner).map(|v| (v.name.clone(), v.string.clone())).collect()
+    }
+
+    /// The same of the archived ones, as lines to be kept in a file of the plugin's: they are
+    /// not in the game's own configs, which would lose them while the plugin is not there.
+    pub fn settings_text(&self, owner: u32) -> String {
+        self.cvars.set_of(owner).filter(|v| v.flags & cvar_flags::ARCHIVE != 0).map(|v| format!("{} {}\n", v.name, token::quoted(&v.string))).collect()
+    }
+
+    /// The names and values of [`Console::settings_text`]'s lines.
+    pub fn parse_settings(text: &str) -> Vec<(String, String)> {
+        let value = |v: &str| v.trim().trim_matches('"').to_owned();
+        text.lines().filter_map(|l| l.trim().split_once(' ')).map(|(name, v)| (name.to_owned(), value(v))).collect()
+    }
+
+    /// `values` given back to those of the cvars that plugin `owner` has.
+    pub fn give_back(&mut self, owner: u32, values: &[(String, String)]) {
+        for (name, value) in values.iter().filter(|(name, _)| self.cvars.owner(name) == Some(owner)).collect::<Vec<_>>() {
+            self.cvars.direct_set(name, value);
+        }
     }
 
     /// `Cvar_RegisterVariable`, refusing command names.
@@ -352,7 +397,7 @@ impl Console {
             log::warn!("Cvar_RegisterVariable: {name} is a command");
             return false;
         }
-        self.cvars.register(name, default, flags)
+        self.cvars.register_for(name, default, flags, self.owner)
     }
 
     fn find_command(&self, name: &str) -> Option<&Command> {
@@ -477,7 +522,7 @@ impl Console {
             self.privileged = privileged;
             match cmd.handler {
                 Handler::Builtin(b) => self.builtin(host, b, &args),
-                Handler::Forward if privileged && host.takes_forward(&args) => {}
+                Handler::Forward if privileged && host.takes_forward(self, &args) => {}
                 Handler::Forward => forward_to_server(host, &args),
                 Handler::Host => {
                     host.command(self, &args);
@@ -799,14 +844,13 @@ impl Console {
         Some(out)
     }
 
-    /// The archived cvars as `name "value"` lines. The original writes `%s "%s"` as is: a value
-    /// a server set with a `"` or a line break in it would close the quotes and run as commands
-    /// at the next start, with a local config's privileges. Those characters are left out.
-    /// docs/deviations.md "Security".
+    /// The archived cvars as `name "value"` lines (a plugin's are kept with it:
+    /// [`Console::settings_text`]). The original writes `%s "%s"` as is: what a
+    /// server set could end its quotes or line and run as commands at the next start, with a
+    /// local config's privileges ([`token::quoted`]; docs/deviations.md "Security").
     fn write_archived(&self, out: &mut String) {
-        for var in self.cvars.iter().filter(|v| v.flags & cvar_flags::ARCHIVE != 0) {
-            let value: String = var.string.chars().filter(|c| !matches!(c, '"' | '\r' | '\n')).collect();
-            out.push_str(&format!("{} \"{value}\"\n", var.name));
+        for var in self.cvars.iter().filter(|v| v.flags & cvar_flags::ARCHIVE != 0 && self.cvars.owner(&v.name).is_none()) {
+            out.push_str(&format!("{} {}\n", var.name, token::quoted(&var.string)));
         }
     }
 
@@ -814,7 +858,7 @@ impl Console {
     fn write_userinfo(&self, userinfo: &InfoString, out: &mut String) {
         for (key, value) in userinfo.pairs() {
             if self.cvars.find(key).is_none() && !key.starts_with('*') {
-                out.push_str(&format!("setinfo \"{key}\" \"{value}\"\n"));
+                out.push_str(&format!("setinfo {} {}\n", token::quoted(key), token::quoted(value)));
             }
         }
     }

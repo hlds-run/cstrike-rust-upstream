@@ -11,7 +11,9 @@ use gs_studio::model::texture_flags;
 use gs_world::World;
 use wgpu::util::DeviceExt;
 
+use crate::animation::Animation;
 use crate::camera::{self, NORMAL_STYLE, NUM_LIGHTSTYLES, View};
+use crate::encode::{Finishers, FrameEncoder};
 use crate::gamma::{GammaSettings, GammaTables};
 use crate::hdr::HdrTarget;
 use crate::lightmap::{DynamicLight, Lightmaps};
@@ -256,6 +258,10 @@ pub struct BrushInstance {
     pub rendermode: RenderMode,
     /// `CL_FxBlend / 255`.
     pub blend: f32,
+    /// `curstate.frame`: not 0, its animated textures show their alternates.
+    pub frame: f32,
+    /// `curstate.rendercolor`: also how fast its scrolling textures move
+    /// ([`Animation::scroll`]).
     pub color: [u8; 3],
     /// `curstate.scale`: the height of its water's waves (`func_water`'s `WaveHeight / 8`).
     pub wave: f32,
@@ -266,7 +272,7 @@ pub struct BrushInstance {
 
 impl BrushInstance {
     pub fn at(model: usize, origin: Vec3) -> Self {
-        Self { model, origin, angles: Vec3::ZERO, rendermode: RenderMode::Normal, blend: 1.0, color: [255; 3], wave: 0.0, elsewhere: false }
+        Self { model, origin, angles: Vec3::ZERO, rendermode: RenderMode::Normal, blend: 1.0, frame: 0.0, color: [255; 3], wave: 0.0, elsewhere: false }
     }
 
     /// `R_RotateForEntity`: translate, then yaw about Z, pitch about Y (positive), roll about X.
@@ -309,7 +315,8 @@ struct ModelUniform {
     transform: [[f32; 4]; 4],
     blend: [f32; 4],
     color: [f32; 4],
-    /// x: the wave height of its water (`curstate.scale`; the world's `movevars.waveHeight`).
+    /// x: the wave height of its water (`curstate.scale`; the world's `movevars.waveHeight`),
+    /// y: its scrolling faces' way ([`Animation::scroll`]), z: [`WorldMesh::lifts`].
     wave: [f32; 4],
 }
 
@@ -474,8 +481,10 @@ struct WorldGpu {
     frame_group: wgpu::BindGroup,
     materials: Vec<Material>,
     models: Vec<Vec<Batch>>,
-    /// `waterFogColor` (`pal[3]`) and `waterFogDensity` (`pal[4].r`) of the world's last water
-    /// texture: the engine takes them from the last `EmitWaterPolys`.
+    animation: Animation,
+    /// [`WorldMesh::lifts`].
+    lifts: Vec<f32>,
+    /// [`WorldMesh::water_fog`].
     water_fog: Option<([u8; 3], u8)>,
 }
 
@@ -486,10 +495,13 @@ pub struct WorldSurfaces {
     /// [`crate::world::WorldVertex`]es, and their triangles' `u32` indices.
     pub vertices: wgpu::Buffer,
     pub indices: wgpu::Buffer,
-    /// Each brush model's batches (model 0 the world), indexed into `indices`.
+    /// Each brush model's batches (model 0 the world), indexed into `indices`, and the
+    /// textures they show in their time.
     pub models: Vec<Vec<Batch>>,
+    pub animation: Animation,
     /// The lightmap atlas (`Rgba8Unorm`, gamma-corrected as the engine draws it), which the
-    /// engine updates in place every frame (light styles, dynamic lights).
+    /// engine updates in place every frame (light styles, dynamic lights) for the faces it draws;
+    /// with the world left out ([`Scene::skip_world`]) the others keep the light they had.
     pub lightmap: wgpu::TextureView,
     /// The skybox's six faces (`rt bk lf ft up dn`), a 2D array.
     pub sky: wgpu::TextureView,
@@ -675,6 +687,11 @@ pub struct Renderer {
     hdr: Option<HdrTarget>,
     /// Frame materials of the 2D sprites, by overlay texture id.
     overlay_sprites: Vec<Vec<Option<Material>>>,
+    /// The plugin drawing now ([`Renderer::drawn_by`]), the overlay textures that are plugins'
+    /// (the id, whose), and the ids free again.
+    owner: Option<u32>,
+    overlay_owners: Vec<(u32, u32)>,
+    overlay_free: Vec<u32>,
     depth: Option<DepthTarget>,
     /// The 4× colour target the whole frame (3D and 2D) is drawn into, resolved into the
     /// caller's target (engine-video.md §5.3.9); `samples == 1` draws directly.
@@ -686,6 +703,8 @@ pub struct Renderer {
     world: Option<WorldGpu>,
     /// The particle dot texture (`particletexture`).
     particle_material: Option<Material>,
+    /// White, for the tinted models' meshes ([`crate::studio::StudioDraw::tint`]).
+    white_material: Option<Material>,
     /// The merged `decals.wad`.
     decal_wad: DecalWad,
     /// Spray logos: each player's decal list entry and the logo's MD5.
@@ -703,6 +722,8 @@ pub struct Renderer {
     /// Mapped chunks the frame's buffer writes are staged in and copied from, reused from frame
     /// to frame (`Queue::write_buffer` allocates a staging buffer for every call).
     belt: wgpu::util::StagingBelt,
+    /// What finishes the frame's stretches (with the frame while it is recorded).
+    finishers: Option<Finishers>,
 }
 
 impl Renderer {
@@ -857,12 +878,16 @@ impl Renderer {
             backdrop,
             hdr: None,
             overlay_sprites: Vec::new(),
+            owner: None,
+            overlay_owners: Vec::new(),
+            overlay_free: Vec::new(),
             depth: None,
             samples,
             msaa: None,
             view_formats: Vec::new(),
             world: None,
             particle_material: None,
+            white_material: None,
             decal_wad: DecalWad::default(),
             custom_decals: HashMap::new(),
             decal_materials: HashMap::new(),
@@ -872,8 +897,10 @@ impl Renderer {
             frame_geometry: crate::studio::Geometry::default(),
             draw_scratch: crate::studio::DrawScratch::default(),
             belt: wgpu::util::StagingBelt::new(device.clone(), BELT_CHUNK),
+            finishers: None,
         };
         renderer.particle_material = Some(renderer.material("particletexture", 8, 8, &particle_texture(), false));
+        renderer.white_material = Some(renderer.material("white", 1, 1, &[255; 4], false));
         renderer.warm_studio_pipelines();
         renderer
     }
@@ -898,6 +925,7 @@ impl Renderer {
             vertices: world.vertices.clone(),
             indices: world.indices.clone(),
             models: world.models.clone(),
+            animation: world.animation.clone(),
             lightmap: world.lightmap_texture.create_view(&wgpu::TextureViewDescriptor::default()),
             sky: world.sky.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() }),
         })
@@ -1035,8 +1063,59 @@ impl Renderer {
     /// sprite table is never cleared). Returns the overlay texture id.
     pub fn upload_overlay_sprite(&mut self, name: &str, sprite: &Sprite) -> u32 {
         let frames = self.sprite_frames(name, sprite, false);
-        self.overlay_sprites.push(frames);
-        (self.overlay_sprites.len() - 1) as u32
+        self.new_overlay(frames)
+    }
+
+    /// An overlay texture of `frames`: its id.
+    fn new_overlay(&mut self, frames: Vec<Option<Material>>) -> u32 {
+        let slot = match self.overlay_free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.overlay_sprites.push(Vec::new());
+                (self.overlay_sprites.len() - 1) as u32
+            }
+        };
+        self.overlay_owners.extend(self.owner.map(|owner| (slot, owner)));
+        if let Some(s) = self.overlay_sprites.get_mut(slot as usize) {
+            *s = frames;
+        }
+        slot
+    }
+
+    /// `material` in the place of overlay texture `slot`; a new one when `slot` is unknown.
+    fn put_overlay(&mut self, slot: u32, material: Material) -> u32 {
+        match self.overlay_sprites.get_mut(slot as usize) {
+            Some(s) => {
+                *s = vec![Some(material)];
+                slot
+            }
+            None => self.new_overlay(vec![Some(material)]),
+        }
+    }
+
+    /// Overlay texture `slot` is needed no more: its id may be another's.
+    pub fn free_overlay(&mut self, slot: u32) {
+        if let Some(s) = self.overlay_sprites.get_mut(slot as usize)
+            && !self.overlay_free.contains(&slot)
+        {
+            s.clear();
+            self.overlay_owners.retain(|&(s, _)| s != slot);
+            self.overlay_free.push(slot);
+        }
+    }
+
+    /// Whose the overlay textures made from now on are (not in the original: the plugin asked to
+    /// draw), until [`Renderer::disown`].
+    pub fn drawn_by(&mut self, owner: Option<u32>) {
+        self.owner = owner;
+    }
+
+    /// Plugin `owner`'s overlay textures are free again.
+    pub fn disown(&mut self, owner: u32) {
+        let gone: Vec<u32> = self.overlay_owners.iter().filter(|(_, o)| *o == owner).map(|(slot, _)| *slot).collect();
+        for slot in gone {
+            self.free_overlay(slot);
+        }
     }
 
     /// Uploads a 2D VGUI image (RGBA8 as decoded) for the session. Returns the overlay texture
@@ -1044,23 +1123,13 @@ impl Renderer {
     /// `GL_CLAMP_TO_EDGE`: tiled images (the menu background) show no seams.
     pub fn upload_overlay_image(&mut self, name: &str, width: u32, height: u32, rgba: &[u8]) -> u32 {
         let material = self.material_with(name, width, height, rgba, false, SamplerKind::Clamp);
-        self.overlay_sprites.push(vec![Some(material)]);
-        (self.overlay_sprites.len() - 1) as u32
+        self.new_overlay(vec![Some(material)])
     }
 
     /// Replaces overlay image `slot` (a forced reload); a new slot when `slot` is unknown.
     pub fn replace_overlay_image(&mut self, slot: u32, name: &str, width: u32, height: u32, rgba: &[u8]) -> u32 {
         let material = self.material_with(name, width, height, rgba, false, SamplerKind::Clamp);
-        match self.overlay_sprites.get_mut(slot as usize) {
-            Some(s) => {
-                *s = vec![Some(material)];
-                slot
-            }
-            None => {
-                self.overlay_sprites.push(vec![Some(material)]);
-                (self.overlay_sprites.len() - 1) as u32
-            }
-        }
+        self.put_overlay(slot, material)
     }
 
     /// Puts a texture its owner draws itself (not in the original: a plugin's GPU-drawn image,
@@ -1068,17 +1137,7 @@ impl Renderer {
     /// is unknown.
     pub fn replace_overlay_view(&mut self, slot: u32, view: &wgpu::TextureView) -> u32 {
         let group = bind_material(&self.device, &self.material_layout, "plugin image", view);
-        let material = Material { group, sampler: SamplerKind::Clamp };
-        match self.overlay_sprites.get_mut(slot as usize) {
-            Some(s) => {
-                *s = vec![Some(material)];
-                slot
-            }
-            None => {
-                self.overlay_sprites.push(vec![Some(material)]);
-                (self.overlay_sprites.len() - 1) as u32
-            }
-        }
+        self.put_overlay(slot, Material { group, sampler: SamplerKind::Clamp })
     }
 
     /// Uploads a studio model's textures (`Mod_LoadStudioModel` §B.3.1) and keeps its geometry.
@@ -1213,10 +1272,7 @@ impl Renderer {
             lightmaps.height
         );
         let spatial = World::from_bsp(&bsp);
-        let water_fog = mesh.models.first().and_then(|batches| batches.iter().rev().find(|b| b.kind == SurfaceKind::Water)).and_then(|b| {
-            let palette = &map.textures.get(b.texture as usize)?.as_ref()?.data.as_ref()?.palette;
-            Some((*palette.get(3)?, palette.get(4)?[0]))
-        });
+        let water_fog = mesh.water_fog(&map.textures);
         self.world = Some(WorldGpu {
             bsp,
             spatial,
@@ -1228,6 +1284,8 @@ impl Renderer {
             frame_group,
             materials,
             models: mesh.models,
+            animation: mesh.animation,
+            lifts: mesh.lifts,
             water_fog,
         });
         self.decals.clear();
@@ -1551,22 +1609,33 @@ impl Renderer {
     }
 
     /// `R_PushDlights` (world), `R_DrawBrushModel`'s marking of brush submodels, then
-    /// `R_RenderDynamicLightmaps` and the re-baked faces' upload.
-    fn update_lightmaps(&mut self, styles: &[i32; NUM_LIGHTSTYLES], scene: &Scene) {
+    /// `R_RenderDynamicLightmaps` and the re-baked faces' upload. Of a scene whose world is
+    /// `elsewhere` ([`Scene::skip_world`]) only the faces the engine still draws with their
+    /// lightmap: those under its decals and of its own brush entities.
+    fn update_lightmaps(&mut self, styles: &[i32; NUM_LIGHTSTYLES], scene: &Scene, elsewhere: bool) {
         // Without a world the next map's lightmaps are built with the new tables anyway.
         let force = std::mem::take(&mut self.gamma_rebuild);
         let Some(world) = self.world.as_mut() else { return };
         let lights = &scene.dlights;
         world.lightmaps.begin_frame();
-        world.lightmaps.mark_lights(&world.bsp, lights, 0, Vec3::ZERO);
         let mut origins = vec![Vec3::ZERO; world.bsp.models.len()];
+        let mut shown = vec![!elsewhere; world.bsp.models.len()];
+        for b in &scene.brushes {
+            if let Some(shown) = shown.get_mut(b.model).filter(|_| !b.elsewhere) {
+                *shown = true;
+            }
+        }
+        if elsewhere && !lights.is_empty() {
+            world.lightmaps.want(self.decals.faces());
+        }
+        world.lightmaps.mark_lights(&world.bsp, lights, 0, Vec3::ZERO, !elsewhere);
         for b in &scene.brushes {
             if world.bsp.models.get(b.model).is_some_and(|m| m.first_face != 0) {
-                world.lightmaps.mark_lights(&world.bsp, lights, b.model, b.origin);
+                world.lightmaps.mark_lights(&world.bsp, lights, b.model, b.origin, shown[b.model]);
                 origins[b.model] = b.origin;
             }
         }
-        world.lightmaps.update(&world.bsp, &self.gamma, styles, lights, &origins, force);
+        world.lightmaps.update(&world.bsp, &self.gamma, styles, lights, &origins, force, &shown, self.decals.faces());
         let (queue, texture, width) = (&self.queue, &world.lightmap_texture, world.lightmaps.width);
         world.lightmaps.upload_dirty(|[x, y, w, h], data| {
             queue.write_texture(
@@ -1581,7 +1650,7 @@ impl Renderer {
     /// One frame: the main view, then the PIP inset view (`rp.nextView`'s second pass) into
     /// its viewport, then the 2D overlay over both.
     pub fn render(&mut self, target: &wgpu::TextureView, size: (u32, u32), view: &View, scene: &Scene, inset: Option<(&View, &Scene, [i32; 4])>) {
-        self.update_lightmaps(&view.light_styles, scene);
+        self.update_lightmaps(&view.light_styles, scene, scene.skip_world && inset.is_none());
         self.update_decals();
         match inset {
             None => self.render_view(target, size, view, scene, None, Some(&scene.overlay)),
@@ -1638,7 +1707,7 @@ impl Renderer {
                 fog,
             }));
         }
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let mut encoder = FrameEncoder::new(&self.device, self.finishers.take().unwrap_or_else(Finishers::new));
         let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
         upload.write(&self.frame_buffer, 0, &frames);
 
@@ -1714,7 +1783,10 @@ impl Renderer {
         self.upload_geometry(&mut encoder, &geo);
         self.frame_geometry = geo;
 
-        let world_slot = ModelUniform { transform: Mat4::IDENTITY.to_cols_array_2d(), blend: [1.0; 4], color: [1.0; 4], wave: [view.wave_height, 0.0, 0.0, 0.0] };
+        let scroll = |color: [u8; 3]| self.world.as_ref().map_or(0.0, |w| w.animation.scroll(color, view.time));
+        let lift = |model: usize| self.world.as_ref().and_then(|w| w.lifts.get(model)).copied().unwrap_or(0.0);
+        // The world is drawn as an entity whose rendercolor is the last water's fog colour.
+        let world_slot = ModelUniform { transform: Mat4::IDENTITY.to_cols_array_2d(), blend: [1.0; 4], color: [1.0; 4], wave: [view.wave_height, scroll(water.0), 0.0, 0.0] };
         let mut uniforms = slot_bytes(&world_slot);
         for b in &ordered {
             let c = b.color.map(|v| f32::from(v) / 256.0);
@@ -1722,7 +1794,7 @@ impl Renderer {
                 transform: b.transform().to_cols_array_2d(),
                 blend: [b.blend; 4],
                 color: [c[0], c[1], c[2], 1.0],
-                wave: [b.wave, 0.0, 0.0, 0.0],
+                wave: [b.wave, scroll(b.color), lift(b.model), 0.0],
             }));
         }
         let mut upload = Upload { belt: &mut self.belt, encoder: &mut encoder };
@@ -1765,7 +1837,7 @@ impl Renderer {
         let cx = ViewDraw {
             scene,
             vp,
-            draw: self.world.as_ref().map(|world| Draw { world, ordered: &ordered, studio_meshes: &studio_meshes, studios, sprite_meshes: &sprite_meshes, sprites }),
+            draw: self.world.as_ref().map(|world| Draw { world, time: view.time, ordered: &ordered, studio_meshes: &studio_meshes, studios, sprite_meshes: &sprite_meshes, sprites }),
             opaque_brushes: &opaque_brushes,
             opaque_studios: &opaque_studios,
             opaque_sprites: &opaque_sprites,
@@ -1786,10 +1858,13 @@ impl Renderer {
                 whole && (t.width(), t.height()) == light_size && t.sample_count() == target.samples && t.format() == DEPTH_FORMAT
             });
             let into = LightPass { target, resolve: resolve.as_ref(), prepass: prepass.as_ref() };
+            encoder.cut();
             let mut pass = Some(target.pass(&mut encoder, false, prepass.as_ref()).forget_lifetime());
             self.draw_view(&mut encoder, &mut pass, &cx, Pipes { world: &light.world, studio: &light.studio }, Some(&into));
             drop(pass);
+            encoder.cut();
             resolve.resolve(&mut encoder, &target.color, msaa.as_ref().unwrap_or(world_target), light_size, self.samples);
+            encoder.cut();
         }
         {
             let mut pass = Some(
@@ -1881,7 +1956,7 @@ impl Renderer {
             self.overlay.draw(&mut pass, size, runs, |texture, frame| self.overlay_frame(texture, frame), world);
         }
         self.belt.finish();
-        self.queue.submit([encoder.finish()]);
+        self.finishers = Some(encoder.submit(&self.queue));
         self.belt.recall();
     }
 
@@ -1921,7 +1996,7 @@ impl Renderer {
     /// and the view model in the engine's order, the plugins' layers at their stages; into the
     /// high-range target (`light`) a layer that reads the frame or its depth has the pass ended
     /// for it and resumed.
-    fn draw_view(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>) {
+    fn draw_view(&self, encoder: &mut FrameEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, pipes: Pipes, light: Option<&LightPass>) {
         let (scene, vp) = (cx.scene, cx.vp);
         let Some(draw) = &cx.draw else {
             for (stage, far) in [(Stage::World, 1.0), (Stage::Opaque, 1.0), (Stage::Translucent, 1.0), (Stage::ViewModel, 0.3)] {
@@ -1932,7 +2007,7 @@ impl Renderer {
         let world = draw.world;
         let set_fog = |pass: &mut wgpu::RenderPass, fog: FogSlot| pass.set_bind_group(0, &world.frame_group, &[fog as u32 * MODEL_SLOT as u32]);
         // A stage's plugin draws, then the engine's fog and world model slot again.
-        let draw_stage = |encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, stage: Stage, fog: FogSlot, far: f32| {
+        let draw_stage = |encoder: &mut FrameEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, stage: Stage, fog: FogSlot, far: f32| {
             if self.draw_layers(encoder, pass, cx, stage, far, light)
                 && let Some(pass) = pass.as_mut()
             {
@@ -1974,7 +2049,7 @@ impl Renderer {
                     SurfaceKind::Water => &pipes.world.water,
                 };
                 pass.set_pipeline(pipeline);
-                self.bind(pass, &world.materials[batch.texture as usize]);
+                self.bind(pass, &world.materials[world.animation.texture(batch.shown[0], draw.time) as usize]);
                 pass.draw_indexed(batch.indices.clone(), 0, 0..1);
             }
         }
@@ -2032,7 +2107,7 @@ impl Renderer {
     /// drew. Into the high-range target, one that reads the frame drawn so far has the pass
     /// ended, that copied ([`HdrResolve::copy_frame`]) and the pass resumed; one that reads the
     /// frame's depth is drawn in a pass of its own with the depth read-only.
-    fn draw_layers(&self, encoder: &mut wgpu::CommandEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, stage: Stage, far: f32, light: Option<&LightPass>) -> bool {
+    fn draw_layers(&self, encoder: &mut FrameEncoder, pass: &mut Option<wgpu::RenderPass<'static>>, cx: &ViewDraw, stage: Stage, far: f32, light: Option<&LightPass>) -> bool {
         let vp = cx.vp;
         let mut drawn = false;
         for (_, layer) in cx.scene.layers.iter().filter(|(s, _)| *s == stage) {
@@ -2043,6 +2118,7 @@ impl Renderer {
             if let Some(l) = light {
                 if layer.reads_frame() {
                     drop(pass.take());
+                    encoder.cut();
                     l.resolve.copy_frame(encoder, &l.target.color);
                     let mut resumed = l.target.pass(encoder, true, l.prepass).forget_lifetime();
                     resumed.set_viewport(vp[0], vp[1], vp[2], vp[3], 0.0, far);
@@ -2050,6 +2126,7 @@ impl Renderer {
                 }
                 if layer.reads_depth() {
                     drop(pass.take());
+                    encoder.cut();
                     let depth = l.target.depth(l.prepass);
                     layer.depth(depth);
                     layer.passes(encoder, depth);
@@ -2118,7 +2195,8 @@ impl Renderer {
                         (RenderMode::TransAdd, _) => &pipes.world.additive,
                     };
                     pass.set_pipeline(pipeline);
-                    self.bind(pass, &d.world.materials[batch.texture as usize]);
+                    let shown = batch.shown[usize::from(b.frame != 0.0)];
+                    self.bind(pass, &d.world.materials[d.world.animation.texture(shown, d.time) as usize]);
                     pass.draw_indexed(batch.indices.clone(), 0, 0..1);
                 }
                 self.draw_decals(pass, pipes, b.model);
@@ -2132,9 +2210,10 @@ impl Renderer {
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                 for mesh in &d.studio_meshes[i] {
-                    let material = match mesh.sprite {
-                        Some(sprite) => self.studio.sprites.get(sprite.0 as usize).and_then(|s| s.frames.get(mesh.texture as usize)).and_then(Option::as_ref),
-                        None => model.materials.get(mesh.texture as usize),
+                    let material = match (mesh.plain, mesh.sprite) {
+                        (true, _) => self.white_material.as_ref(),
+                        (false, Some(sprite)) => self.studio.sprites.get(sprite.0 as usize).and_then(|s| s.frames.get(mesh.texture as usize)).and_then(Option::as_ref),
+                        (false, None) => model.materials.get(mesh.texture as usize),
                     };
                     let (Some(pipeline), Some(material)) = (pipes.studio.get(&mesh.key), material) else {
                         continue;
@@ -2206,6 +2285,8 @@ struct ViewDraw<'a> {
 
 struct Draw<'a> {
     world: &'a WorldGpu,
+    /// `cl.time`.
+    time: f64,
     ordered: &'a [&'a BrushInstance],
     studio_meshes: &'a [Vec<MeshDraw>],
     studios: &'a [StudioDraw],
@@ -2213,8 +2294,9 @@ struct Draw<'a> {
     sprites: &'a [SpriteDraw],
 }
 
-/// `size` times `scale` (held to a quarter to all of it), each side a pixel at least.
-fn scaled(size: (u32, u32), scale: f32) -> (u32, u32) {
+/// `size` times `scale` (held to a quarter to all of it), each side a pixel at least: a
+/// high-range target's size by [`HdrResolve::scale`].
+pub fn scaled(size: (u32, u32), scale: f32) -> (u32, u32) {
     let s = if scale.is_finite() { scale.clamp(0.25, 1.0) } else { 1.0 };
     (((size.0 as f32 * s).round() as u32).max(1), ((size.1 as f32 * s).round() as u32).max(1))
 }

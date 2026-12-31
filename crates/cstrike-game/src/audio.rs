@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use cs_plugin::{PluginAudio, PluginSounds, SoundCue, SoundFrame, SoundFrom};
+use cs_plugin::{PluginAudio, PluginSounds, SoundCue, SoundFrame, SoundFrom, SoundOn};
 use gs_console::Console;
 use gs_console::cvar::Cvars;
 use gs_fs::FileSystem;
@@ -15,6 +15,7 @@ use gs_protocol::messages::{Sound, SoundName, StaticSound, sound_flags};
 use gs_sound::mixer::OUTPUT_RATE;
 use gs_sound::music::{CdAudio, MusicInput};
 use gs_sound::voice::{VoiceCodec, VoiceSettings};
+use gs_sound::device::StreamId;
 use gs_sound::{Device, Listener, Settings, SfxId, SoundSystem, chan, flags};
 
 /// Engine commands of the sound system.
@@ -61,6 +62,13 @@ pub struct PluginView<'a> {
     pub trace: &'a dyn Fn([f32; 3], [f32; 3]) -> f32,
 }
 
+/// A plugin's side of the sound: whose, and its stream in the device.
+struct PluginSound {
+    copy: u32,
+    stream: StreamId,
+    sounds: Box<dyn PluginSounds>,
+}
+
 /// The open device and the mixer.
 pub struct Audio {
     sound: SoundSystem,
@@ -73,15 +81,15 @@ pub struct Audio {
     dump: Option<(PathBuf, Vec<[i16; 2]>)>,
     /// This update's mixed frames.
     frames: Vec<[i16; 2]>,
-    /// The voice codec: Steam's, or without a Steam client `gs-voicecodec`'s (`None` only when
-    /// that failed to start; voice then decodes and records nothing).
-    codec: Option<Box<dyn VoiceCodec>>,
+    /// The voice codec: Steam's microphone or, without a Steam client, `gs-voicecodec`'s, which
+    /// decodes the others' voices either way.
+    codec: Box<dyn VoiceCodec>,
     /// `CCDAudio` over the device's music stream.
     music: CdAudio,
     /// `realtime` of the last engine frame (for `cd fadeout`).
     realtime: f64,
     /// The plugins' sounds.
-    plugin_sounds: Vec<Box<dyn PluginSounds>>,
+    plugin_sounds: Vec<PluginSound>,
 }
 
 impl Drop for Audio {
@@ -130,7 +138,7 @@ impl Audio {
         fs: &FileSystem,
         rng: gs_common::rng::EngineRng,
         dump: Option<PathBuf>,
-        codec: Option<Box<dyn VoiceCodec>>,
+        codec: Box<dyn VoiceCodec>,
         mp3volume: f32,
     ) -> Option<Self> {
         match Device::open() {
@@ -153,10 +161,17 @@ impl Audio {
         }
     }
 
-    /// A plugin's sounds: its stream joins the device's.
-    pub fn attach(&mut self, audio: PluginAudio) {
-        self.device.add_stream(audio.stream);
-        self.plugin_sounds.push(audio.sounds);
+    /// Plugin copy `copy`'s sounds: its stream joins the device's.
+    pub fn attach(&mut self, copy: u32, audio: PluginAudio) {
+        let stream = self.device.add_stream(audio.stream);
+        self.plugin_sounds.push(PluginSound { copy, stream, sounds: audio.sounds });
+    }
+
+    /// Plugin copy `copy`'s sounds end.
+    pub fn detach(&mut self, copy: u32) {
+        for gone in self.plugin_sounds.extract_if(.., |p| p.copy == copy) {
+            self.device.remove_stream(gone.stream);
+        }
     }
 
     /// The device's rate, which plugins' streams play at.
@@ -168,10 +183,10 @@ impl Audio {
     fn taken(&mut self, cue: &SoundCue) -> bool {
         self.plugin_sounds
             .iter_mut()
-            .fold(false, |taken, p| p.cue(cue) | taken)
+            .fold(false, |taken, p| p.sounds.cue(cue) | taken)
     }
 
-    /// A new server connection: `S_StopAllSounds`, and `CL_ReallocateDynamicData`'s
+    /// A new server connection: the last level's end, and `CL_ReallocateDynamicData`'s
     /// `cl.max_edicts` for `maxclients`; the level's sounds are precached again.
     pub fn new_level(&mut self, maxclients: u8) {
         self.stop_all();
@@ -179,11 +194,19 @@ impl Audio {
         self.precached = false;
     }
 
-    /// `S_StopAllSounds`.
+    /// The level's end (`CL_Disconnect`): `S_StopAllSounds`, then the plugins forget the level.
     pub fn stop_all(&mut self) {
+        self.stop_sounds();
+        for p in &mut self.plugin_sounds {
+            p.sounds.level_over();
+        }
+    }
+
+    /// `S_StopAllSounds`.
+    fn stop_sounds(&mut self) {
         self.sound.stop_all();
         for p in &mut self.plugin_sounds {
-            p.stop_all();
+            p.sounds.stop_all();
         }
     }
 
@@ -205,8 +228,14 @@ impl Audio {
         }
     }
 
-    /// `Parse_svc_sound`.
-    pub fn server_sound(&mut self, s: &Sound) {
+    /// A sound the original does not play (the server kept it from the player), for the plugins
+    /// alone: `sample` in the world at `origin`.
+    pub fn plugin_sound(&mut self, sample: &str, origin: [f32; 3], volume: f32, attenuation: f32) {
+        self.taken(&SoundCue { sample, entity: 0, channel: chan::STATIC, origin, volume, attenuation, pitch: 100, flags: 0, from: SoundFrom::Server, on: SoundOn::default() });
+    }
+
+    /// `Parse_svc_sound`; `on`: what its entity is, for the plugins.
+    pub fn server_sound(&mut self, s: &Sound, on: SoundOn) {
         if usize::from(s.entity) >= self.max_edicts {
             log::debug!(
                 "CL_Parse_Sound: ent = {}, cl.max_edicts {}",
@@ -236,6 +265,7 @@ impl Audio {
             pitch: i32::from(s.pitch),
             flags: f,
             from,
+            on,
         };
         if self.taken(&cue) {
             return;
@@ -282,6 +312,7 @@ impl Audio {
             pitch: i32::from(s.pitch),
             flags: f,
             from: SoundFrom::Static,
+            on: SoundOn::default(),
         };
         if self.taken(&cue) {
             return;
@@ -302,7 +333,7 @@ impl Audio {
     pub fn stop(&mut self, ent: i32, channel: i32) {
         self.sound.stop(ent, channel);
         for p in &mut self.plugin_sounds {
-            p.stop(ent, channel);
+            p.sounds.stop(ent, channel);
         }
     }
 
@@ -341,6 +372,7 @@ impl Audio {
                     pitch: *pitch,
                     flags: f,
                     from,
+                    on: SoundOn::default(),
                 };
                 if self.taken(&cue) {
                     return;
@@ -384,6 +416,7 @@ impl Audio {
                     pitch: 100,
                     flags: flags::STOP,
                     from,
+                    on: SoundOn::default(),
                 };
                 if self.taken(&cue) {
                     return;
@@ -419,6 +452,7 @@ impl Audio {
                 pitch: pitch.max(0),
                 flags: 0,
                 from: SoundFrom::Hud,
+                on: SoundOn::default(),
             };
             if self.taken(&cue) {
                 return;
@@ -451,6 +485,7 @@ impl Audio {
                 pitch: 100,
                 flags: 0,
                 from,
+                on: SoundOn::default(),
             };
             if self.taken(&cue) {
                 return;
@@ -477,7 +512,7 @@ impl Audio {
         }
         match name.as_str() {
             "stopsound" => {
-                self.stop_all();
+                self.stop_sounds();
                 return true;
             }
             "soundlist" => {
@@ -586,7 +621,7 @@ impl Audio {
             trace: view.trace,
         };
         for p in &mut self.plugin_sounds {
-            p.update(&frame);
+            p.sounds.update(&frame);
         }
         self.sound.settings = Settings {
             volume: v("volume"),
@@ -655,48 +690,34 @@ impl Audio {
     /// `Voice_Init` (`Host_Init` and `svc_voiceinit`).
     pub fn voice_init(&mut self, console: &Console) {
         self.voice_settings(&console.cvars);
-        self.sound
-            .voice_init(self.codec.as_deref_mut().map(|c| c as &mut dyn VoiceCodec));
+        self.sound.voice_init(Some(self.codec.as_mut()));
     }
 
     /// `Voice_Deinit` (`Host_Shutdown`).
     pub fn voice_shutdown(&mut self) {
-        self.sound
-            .voice_deinit(self.codec.as_deref_mut().map(|c| c as &mut dyn VoiceCodec));
+        self.sound.voice_deinit(Some(self.codec.as_mut()));
     }
 
     /// `Parse_svc_voicedata` once the sender is a valid entity.
     pub fn voice_data(&mut self, console: &Console, ent: i32, local: bool, data: &[u8]) {
         self.voice_settings(&console.cvars);
-        self.sound.voice_data(
-            self.codec.as_deref_mut().map(|c| c as &mut dyn VoiceCodec),
-            ent,
-            local,
-            data,
-        );
+        self.sound.voice_data(Some(self.codec.as_mut()), ent, local, data);
     }
 
     /// `Voice_Idle((f32)host_frametime)`.
     pub fn voice_idle(&mut self, console: &Console, dt: f32) {
         self.voice_settings(&console.cvars);
-        self.sound.voice_idle(
-            dt,
-            self.codec.as_deref_mut().map(|c| c as &mut dyn VoiceCodec),
-        );
+        self.sound.voice_idle(dt, Some(self.codec.as_mut()));
     }
 
     /// `Voice_RecordStart` (`+voicerecord`, with `voice_recordtofile`).
     pub fn voice_record_start(&mut self, to_file: bool) {
-        self.sound.voice_record_start(
-            self.codec.as_deref_mut().map(|c| c as &mut dyn VoiceCodec),
-            to_file,
-        );
+        self.sound.voice_record_start(Some(self.codec.as_mut()), to_file);
     }
 
     /// `Voice_RecordStop`.
     pub fn voice_record_stop(&mut self) {
-        self.sound
-            .voice_record_stop(self.codec.as_deref_mut().map(|c| c as &mut dyn VoiceCodec));
+        self.sound.voice_record_stop(Some(self.codec.as_mut()));
     }
 
     /// `Voice_IsRecording`.
@@ -706,14 +727,12 @@ impl Audio {
 
     /// `VoiceTweak_StartVoiceTweakMode` (GameUI's Test Microphone).
     pub fn voice_tweak_start(&mut self) -> bool {
-        self.sound
-            .voice_tweak_start(self.codec.as_deref_mut().map(|c| c as &mut dyn VoiceCodec))
+        self.sound.voice_tweak_start(Some(self.codec.as_mut()))
     }
 
     /// `VoiceTweak_EndVoiceTweakMode`.
     pub fn voice_tweak_end(&mut self) {
-        self.sound
-            .voice_tweak_end(self.codec.as_deref_mut().map(|c| c as &mut dyn VoiceCodec));
+        self.sound.voice_tweak_end(Some(self.codec.as_mut()));
     }
 
     /// `g_pMixerControls` exists (voice is up) and `VoiceTweak_GetSpeakingVolume`.
@@ -729,10 +748,7 @@ impl Audio {
         if !self.sound.voice.is_recording() {
             return 0;
         }
-        self.sound.voice_compressed(
-            self.codec.as_deref_mut().map(|c| c as &mut dyn VoiceCodec),
-            out,
-        )
+        self.sound.voice_compressed(Some(self.codec.as_mut()), out)
     }
 
     /// The queued `HUD_VoiceStatus` calls and voice debug prints.

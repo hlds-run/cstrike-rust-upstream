@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use gs_fs::{FileSystem, PathId};
+use gs_fs::FileSystem;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
@@ -169,12 +169,11 @@ impl HttpDownloads {
             finished = true;
             match body {
                 Some(data) => {
-                    if !fs.exists(&req.file)
-                        && let Err(e) = fs.write(&req.file, PathId::GameDownload, &data)
-                    {
-                        out.lines.push((false, format!("{}: {e}\n", req.file)));
-                    }
-                    out.lines.push((true, format!("Saved {}{} to disk\n", req.base, req.file)));
+                    let kept = if fs.exists(&req.file) { Ok(()) } else { fs.save_download(&req.file, &data).map(|_| ()) };
+                    out.lines.push(match kept {
+                        Ok(()) => (true, format!("Saved {}{} to disk\n", req.base, req.file)),
+                        Err(e) => (false, format!("Not kept: {e}\n")),
+                    });
                 }
                 None => out.lines.push((true, format!("Failed HTTP download of {}{}.\n", req.base, req.file))),
             }

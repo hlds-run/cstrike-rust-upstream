@@ -3,6 +3,7 @@
 
 use std::any::Any;
 
+use gs_common::token::quoted;
 use gs_vgui::controls::button::Button;
 use gs_vgui::controls::combo_box::ComboBox;
 use gs_vgui::controls::label::Label;
@@ -549,8 +550,18 @@ fn init_logo_list(ui: &mut Ui, combo: PanelId, host: &Shared, fs: &dyn GameFs, s
         fs.remove("logos/remapped.bmp", id);
     }
     let cur = host.borrow().cvar_string("cl_logofile").unwrap_or("").to_owned();
+    for (i, name) in logo_names(fs.find("logos/*.bmp", None)).iter().enumerate() {
+        cv::combo_add_item(ui, combo, name, "");
+        if name.eq_ignore_ascii_case(&cur) {
+            cv::combo_set_initial_item(ui, combo, i as i32, s);
+        }
+    }
+}
+
+/// The logos among the files found as `logos/*.bmp`, as `InitLogoList` lists them.
+pub fn logo_names(found: Vec<(String, bool)>) -> Vec<String> {
     let mut tree: Vec<String> = Vec::new();
-    for (f, _) in fs.find("logos/*.bmp", None) {
+    for (f, _) in found {
         if f.eq_ignore_ascii_case("remapped.bmp") || f.is_empty() || f.starts_with('.') {
             continue;
         }
@@ -563,12 +574,7 @@ fn init_logo_list(ui: &mut Ui, combo: PanelId, host: &Shared, fs: &dyn GameFs, s
             tree.insert(pos, name);
         }
     }
-    for (i, name) in tree.iter().enumerate() {
-        cv::combo_add_item(ui, combo, name, "");
-        if name.eq_ignore_ascii_case(&cur) {
-            cv::combo_set_initial_item(ui, combo, i as i32, s);
-        }
-    }
+    tree
 }
 
 impl MultiplayerPage {
@@ -721,10 +727,10 @@ impl PageHooks for MultiplayerPage {
             self.host.borrow_mut().cvar_set("cl_crosshair_color", &format!("{r} {g} {b}"));
         }
         let Some(cmd) = cv::combo_active_command(ui, self.spray_color).filter(|c| !c.is_empty()) else { return };
-        self.host.borrow_mut().client_cmd(&format!("cl_logofile {}\n", self.logo_name).chars().take(0x1FE).collect::<String>());
+        self.host.borrow_mut().client_cmd(&format!("cl_logofile {}\n", quoted(&self.logo_name)));
         let tga = format!("logos/{}.tga", self.logo_name);
         if self.fs.exists(&tga) {
-            if let Some(wad) = logo_wad_from_tga(self.fs.as_ref(), &tga) {
+            if let Some(wad) = self.fs.read(&tga).and_then(|d| logo_wad_from_tga(&d)) {
                 self.fs.write_config("tempdecal.wad", &wad);
             }
             return;
@@ -740,6 +746,18 @@ impl PageHooks for MultiplayerPage {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// The spray file (`tempdecal.wad`) the page makes of logo `name` in the colour `cl_logocolor`
+/// names as `color` (its first for another), for a plugin's own page: the logo's file read by
+/// `read`; the `logos/remapped.bmp` between them changes none of its texels.
+pub fn logo_wad(read: &dyn Fn(&str) -> Option<Vec<u8>>, name: &str, color: &str) -> Option<Vec<u8>> {
+    if let Some(tga) = read(&format!("logos/{name}.tga")) {
+        return logo_wad_from_tga(&tga);
+    }
+    let bmp = read(&format!("logos/{name}.bmp")).filter(|d| d.starts_with(b"BM"))?;
+    let (_, r, g, b) = LOGO_COLORS.into_iter().find(|(n, ..)| n.eq_ignore_ascii_case(color)).unwrap_or(LOGO_COLORS[0]);
+    logo_wad_from_bmp(bmp.get(14..)?, r, g, b)
 }
 
 /// `RemapLogo`: `logos/<name>.bmp` with biClrUsed 256 and a black→colour ramp palette written
@@ -837,9 +855,27 @@ fn wad3(mips: &[u8], disk: usize) -> Vec<u8> {
     out
 }
 
-/// The miptex header, the four mip levels (top-left sample of each block) and the palette
-/// tail; `None` when a side is not a multiple of 16.
-fn mip_tex(mip0: &[u8], w: usize, h: usize, palette_tail: [u8; 3]) -> Option<Vec<u8>> {
+/// The original's palette: black but its last entry.
+fn tail_palette(last: [u8; 3]) -> [[u8; 3]; 256] {
+    let mut palette = [[0; 3]; 256];
+    palette[255] = last;
+    palette
+}
+
+/// A one-lump spray file of a `w` × `h` picture of `palette` indices, row by row from the top;
+/// `None` when a side is not a multiple of 16.
+pub fn picture_wad(indices: &[u8], w: usize, h: usize, palette: &[[u8; 3]; 256]) -> Option<Vec<u8>> {
+    let mut mips = mip_tex(indices, w, h, palette)?;
+    while mips.len() % 4 != 0 {
+        mips.push(0);
+    }
+    let disk = mips.len();
+    Some(wad3(&mips, disk))
+}
+
+/// The miptex header, the four mip levels (top-left sample of each block) and the palette;
+/// `None` when a side is not a multiple of 16.
+fn mip_tex(mip0: &[u8], w: usize, h: usize, palette: &[[u8; 3]; 256]) -> Option<Vec<u8>> {
     if (w | h) & 0xF != 0 {
         return None;
     }
@@ -866,8 +902,7 @@ fn mip_tex(mip0: &[u8], w: usize, h: usize, palette_tail: [u8; 3]) -> Option<Vec
         out[offs_at + k * 4..offs_at + k * 4 + 4].copy_from_slice(&o.to_le_bytes());
     }
     out.extend_from_slice(&256u16.to_le_bytes());
-    out.extend_from_slice(&[0u8; 765]);
-    out.extend_from_slice(&palette_tail);
+    out.extend_from_slice(palette.as_flattened());
     Some(out)
 }
 
@@ -881,21 +916,15 @@ fn logo_wad_from_bmp(bmp: &[u8], r: i32, g: i32, b: i32) -> Option<Vec<u8>> {
         let src = pixels.get((h - 1 - y) * w..(h - y) * w)?;
         mip0[y * w..(y + 1) * w].copy_from_slice(src);
     }
-    let mut mips = mip_tex(&mip0, w, h, [r as u8, g as u8, b as u8])?;
     if w != h || ![16, 32, 64].contains(&w) {
         return None;
     }
-    while mips.len() % 4 != 0 {
-        mips.push(0);
-    }
-    let disk = mips.len();
-    Some(wad3(&mips, disk))
+    picture_wad(&mip0, w, h, &tail_palette([r as u8, g as u8, b as u8]))
 }
 
 /// `UpdateLogoWAD_TGA`: the three channel mips (R, G, B) of a coloured spray.
-fn logo_wad_from_tga(fs: &dyn GameFs, path: &str) -> Option<Vec<u8>> {
-    let data = fs.read(path)?;
-    let (w, h, rgba) = load_tga_gameui(&data)?;
+fn logo_wad_from_tga(tga: &[u8]) -> Option<Vec<u8>> {
+    let (w, h, rgba) = load_tga_gameui(tga)?;
     let mut all = Vec::new();
     let mut first = 0;
     for (k, (ch, tail)) in [(0usize, [255u8, 0, 0]), (1, [0, 255, 0]), (2, [0, 0, 255])].into_iter().enumerate() {
@@ -907,7 +936,7 @@ fn logo_wad_from_tga(fs: &dyn GameFs, path: &str) -> Option<Vec<u8>> {
                 if (-2_147_483_648.0..2_147_483_648.0).contains(&v) { v as i32 as u8 } else { 0 }
             })
             .collect();
-        let mut m = mip_tex(&mip0, w, h, tail)?;
+        let mut m = mip_tex(&mip0, w, h, &tail_palette(tail))?;
         while m.len() % 4 != 0 {
             m.push(0);
         }

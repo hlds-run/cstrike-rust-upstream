@@ -252,6 +252,7 @@ fn stick_model(flags: i32) -> std::sync::Arc<gs_studio::StudioModel> {
         bbmax: [0.0; 3],
         flags,
         bones: vec![bone],
+        skeleton: 0,
         controllers: Vec::new(),
         hitboxes: vec![
             HitBox { bone: 0, group: 3, mins: [-20.0, -2.0, -2.0], maxs: [20.0, 2.0, 2.0] },

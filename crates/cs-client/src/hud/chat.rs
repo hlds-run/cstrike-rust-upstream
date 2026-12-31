@@ -154,7 +154,7 @@ impl SayText {
         let mut line = colorize(&text, &sender_name, team_color(team), con_color);
         self.printed = self.printed.wrapping_add(1);
         line.print = self.printed;
-        eng.chat_line(&super::ChatPrint { print: self.printed, format: said.token, team, args: said.given, line: &line.text });
+        eng.chat_line(&super::ChatPrint { print: self.printed, format: said.token, sender, team, args: said.given, line: &line.text });
         if self.lines.len() >= MAX_LINES {
             self.scroll(eng);
         }

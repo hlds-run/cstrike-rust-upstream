@@ -10,7 +10,7 @@ use gs_protocol::messages::{
     Customization as CustomizationMsg, Resource, ResourceList, resource_flags,
 };
 
-use super::{Client, ClientEvent, State, UiEvent, is_safe_download};
+use super::{Client, ClientEvent, State, UiEvent};
 use crate::custom::{Customization, T_DECAL, local_logo};
 use crate::hpak::{Hpak, md5_from_name, md5_hex};
 use crate::resources::{self, kind};
@@ -191,7 +191,7 @@ impl Client {
                 self.on_hand.push(r);
                 continue;
             }
-            if !is_safe_download(&r.name) {
+            if !gs_fs::downloadable(&resources::resource_path(&r)) {
                 self.print(format!(
                     "Invalid file type...skipping download of {}\n",
                     r.name
@@ -298,12 +298,11 @@ impl Client {
             ));
             return true;
         }
-        let name = gs_common::bytestr::truncate_encoded(name, 259).into_owned();
         if self.http.can_use(&self.download_url, &self.http_key()) {
             let server = self
                 .server
                 .map_or_else(|| self.server_name.clone(), |a| a.to_string());
-            self.http.queue(&self.download_url, &name, &server);
+            self.http.queue(&self.download_url, name, &server);
             *http = true;
         } else {
             clc::stringcmd(w, &format!("dlfile {name}"));
@@ -448,14 +447,10 @@ impl Client {
             return;
         }
         if !name.starts_with('!') {
-            if !is_safe_download(name) {
-                self.print(format!("refusing unsafe download name {name}\n"));
-                return;
-            }
             if self.fs.exists(name) {
                 self.print(format!("Can't download {name}, already exists\n"));
-            } else if let Err(e) = self.fs.write(name, gs_fs::PathId::GameDownload, data) {
-                self.print(format!("writing {name}: {e}\n"));
+            } else if let Err(e) = self.fs.save_download(name, data) {
+                self.print(format!("Not kept: {e}\n"));
             }
         }
         self.process_file(name, Some(data));

@@ -54,6 +54,18 @@ fn skip_whitespace_and_comments(mut s: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// `arg` as one argument of a console command: in quotes, without what would end them or the
+/// line (`exec` ends one at any control character when the file does not fit the command
+/// buffer). For whatever a command is made of and someone else may have set or named (a cvar's
+/// value, a file, a player): `name "x"; quit` stays a name.
+pub fn quoted(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    out.extend(arg.chars().filter(|&c| c >= ' ' && c != '"'));
+    out.push('"');
+    out
+}
+
 /// A tokenized command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Args {

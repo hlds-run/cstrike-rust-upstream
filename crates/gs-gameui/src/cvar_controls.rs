@@ -5,6 +5,7 @@
 
 use std::any::Any;
 
+use gs_common::token::quoted;
 use gs_formats::keyvalues::Block;
 use gs_vgui::controls::combo_box::ComboBox;
 use gs_vgui::controls::menu::Menu;
@@ -190,7 +191,7 @@ pub fn apply_changes(ui: &mut Ui, id: PanelId, immediate: bool) {
                 if immediate {
                     host.borrow_mut().cvar_set(&e.cvar, &text);
                 } else {
-                    host.borrow_mut().client_cmd(&format!("{} \"{}\"", e.cvar, text));
+                    host.borrow_mut().client_cmd(&format!("{} {}", e.cvar, quoted(&text)));
                 }
                 e.start = text;
             }

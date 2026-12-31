@@ -31,6 +31,8 @@ const PROPORTIONAL: &str = "#proportional";
 const HD_PROPORTIONAL: &str = "#hdproportional";
 /// Font-table key prefix of a plugin's scheme fonts (`Plugin/<scheme>/<font>`).
 const PLUGIN_FONT: &str = "Plugin/";
+/// Font-table key prefix of fonts of no scheme (`Plain/<tall> <weight> <outline> <family>`).
+const PLAIN_FONT: &str = "Plain/";
 
 /// Blend state of a quad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -235,6 +237,13 @@ pub struct ScreenInfo {
     pub char_widths: [i32; 256],
 }
 
+/// A plugin's scheme ([`Screen::add_plugin_scheme`]), and whose it is.
+struct PluginScheme {
+    name: String,
+    owner: Option<u32>,
+    scheme: Scheme,
+}
+
 /// The engine 2D state and this frame's draw list.
 pub struct Screen {
     pub width: u32,
@@ -250,13 +259,16 @@ pub struct Screen {
     text_color: [u8; 3],
     /// `con_color`, restored after every console string.
     pub con_color: [u8; 3],
-    pub localize: Localize,
+    /// (Shared: a plugin draws with the screen and reads the texts.)
+    pub localize: Arc<Localize>,
     scheme: Scheme,
     /// The client DLL's `resource/ClientScheme.res` (VGUI2 viewport panels).
     client_scheme: Scheme,
     /// Plugins' own schemes by name (not in the original): fonts as a Source surface makes
     /// them.
-    plugin_schemes: Vec<(String, Scheme)>,
+    plugin_schemes: Vec<PluginScheme>,
+    /// The plugin drawing now ([`Screen::drawn_by`]).
+    owner: Option<u32>,
     /// Installed faces, scanned on the first font load.
     index: Option<FontIndex>,
     fonts: Vec<(String, Option<Font>)>,
@@ -278,10 +290,11 @@ impl Screen {
             scissor: None,
             text_color: [255, 180, 30],
             con_color: [255, 180, 30],
-            localize,
+            localize: Arc::new(localize),
             scheme,
             client_scheme: Scheme::default(),
             plugin_schemes: Vec::new(),
+            owner: None,
             index: None,
             fonts: Vec::new(),
             language: "english".to_owned(),
@@ -315,6 +328,43 @@ impl Screen {
         self.atlas = GlyphAtlas::new(self.atlas.size);
         for name in names {
             self.font(&name);
+        }
+    }
+
+    /// The engine scheme read again (not in the original: with a plugin's in its place, or in
+    /// place of a plugin's), and every font made of it.
+    pub fn set_scheme(&mut self, scheme: Scheme) {
+        self.scheme = scheme;
+        self.reload_fonts();
+    }
+
+    /// Every image made of a file read again, in its texture's place.
+    pub fn reload_images(&mut self, loader: &mut dyn SpriteLoader) {
+        let names: Vec<String> = self.images.keys().cloned().collect();
+        for name in names {
+            self.reload_image(&name, loader);
+        }
+    }
+
+    /// Whose the schemes added from now on are (not in the original: the plugin asked to draw).
+    pub fn drawn_by(&mut self, owner: Option<u32>) {
+        self.owner = owner;
+    }
+
+    /// Plugin `owner`'s font faces and schemes taken out, and the fonts made of them; the
+    /// others' made again without its faces.
+    pub fn disown(&mut self, owner: u32) {
+        let faces = self.index.as_mut().is_some_and(|index| index.remove(owner));
+        let schemes: Vec<PluginScheme> = self.plugin_schemes.extract_if(.., |s| s.owner == Some(owner)).collect();
+        for (k, (name, _)) in self.fonts.iter_mut().enumerate() {
+            let gone = name.strip_prefix(PLUGIN_FONT).and_then(|n| n.split_once('/')).is_some_and(|(scheme, _)| schemes.iter().any(|s| s.name == scheme));
+            if gone {
+                // (Its id stays taken, under a name no font has.)
+                *name = format!("{PLUGIN_FONT}{k}");
+            }
+        }
+        if faces || !schemes.is_empty() {
+            self.reload_fonts();
         }
     }
 
@@ -362,8 +412,8 @@ impl Screen {
     /// of fonts as a Source surface makes them — outlines, proportional fonts scaled by
     /// `SH / 480`, no language sizes. A scheme added again keeps the first text.
     pub fn add_plugin_scheme(&mut self, name: &str, text: &str) {
-        if !self.plugin_schemes.iter().any(|(n, _)| n == name) {
-            self.plugin_schemes.push((name.to_owned(), Scheme::parse_plugin(text)));
+        if !self.plugin_schemes.iter().any(|s| s.name == name) {
+            self.plugin_schemes.push(PluginScheme { name: name.to_owned(), owner: self.owner, scheme: Scheme::parse_plugin(text) });
         }
     }
 
@@ -373,6 +423,11 @@ impl Screen {
         let full = format!("{PLUGIN_FONT}{scheme}/{font}{}", if proportional { PROPORTIONAL } else { "" });
         self.font_spec(&full)?;
         Some(self.font(&full))
+    }
+
+    /// A font of no scheme (not in the original): `family` `tall` pixels high.
+    pub fn plain_font(&mut self, family: &str, tall: i32, weight: i32, outline: bool) -> FontId {
+        self.font(&format!("{PLAIN_FONT}{tall} {weight} {} {family}", u8::from(outline)))
     }
 
     /// `text` in `font` from `(x, y)` (the cells' top), alpha-blended in `color` (`ISurface::
@@ -388,9 +443,15 @@ impl Screen {
     /// The scheme's definition of a font name (with the client and proportional prefixes), at
     /// the language's size.
     fn font_spec(&self, name: &str) -> Option<scheme::FontSpec> {
+        if let Some(plain) = name.strip_prefix(PLAIN_FONT) {
+            let mut words = plain.splitn(4, ' ');
+            let mut number = || words.next()?.parse::<i32>().ok();
+            let (tall, weight, outline) = (number()?, number()?, number()? != 0);
+            return Some(scheme::FontSpec { family: words.next()?.to_owned(), tall, weight, antialias: true, dropshadow: false, italic: false, symbol: false, outline });
+        }
         if let Some(rest) = name.strip_prefix(PLUGIN_FONT) {
             let (scheme, font) = rest.split_once('/')?;
-            let (_, s) = self.plugin_schemes.iter().find(|(n, _)| n == scheme)?;
+            let s = &self.plugin_schemes.iter().find(|s| s.name == scheme)?.scheme;
             return match font.strip_suffix(PROPORTIONAL) {
                 Some(base) => s.font_source_proportional(base, self.height),
                 None => s.font(font, self.height),
@@ -454,11 +515,14 @@ impl Screen {
     }
 
     /// TrueType faces (a file's bytes each) the schemes may name besides the installed ones
-    /// (not in the original: a plugin's fonts); faces that do not parse are skipped.
-    pub fn add_font_faces(&mut self, faces: &[Vec<u8>]) {
+    /// (not in the original: plugin `owner`'s fonts); faces that do not parse are skipped.
+    pub fn add_font_faces(&mut self, owner: u32, faces: &[Vec<u8>]) {
+        if faces.is_empty() {
+            return;
+        }
         let index = self.index.get_or_insert_with(FontIndex::scan);
         for data in faces {
-            if !index.add(data) {
+            if !index.add(owner, data) {
                 log::warn!("a plugin's font face does not parse");
             }
         }

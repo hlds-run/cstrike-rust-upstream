@@ -25,6 +25,36 @@ pub struct SurfaceState {
     pub sounds: Vec<String>,
 }
 
+/// What the names of a skin's textures start with.
+const SKIN: &str = "#skin/";
+
+impl SurfaceState {
+    /// The images made of files read again, and the fonts not found before looked for again:
+    /// the files are others now (a plugin's in the game's place, or the game's own again).
+    pub fn reload(&mut self, screen: &mut Screen, loader: &mut dyn SpriteLoader) {
+        screen.reload_images(loader);
+        self.textures.retain(|_, texture| texture.is_some());
+        self.font_keys.retain(|_, font| font.0 != 0);
+        for (name, texture) in self.textures.iter_mut().filter(|(name, _)| !name.starts_with(SKIN)) {
+            if let (Some(texture), Some(image)) = (texture, screen.load_image(name, loader))
+                && let Some(slot) = self.images.get_mut(texture.id as usize)
+            {
+                *slot = image;
+                (texture.width, texture.height) = (image.width as i32, image.height as i32);
+            }
+        }
+    }
+
+    /// A skin's textures are needed no more: another skin's have the same names.
+    pub fn forget_skin(&mut self, renderer: &mut gs_render::Renderer) {
+        for (_, texture) in self.textures.extract_if(|name, _| name.starts_with(SKIN)) {
+            if let Some(image) = texture.and_then(|t| self.images.get(t.id as usize)) {
+                renderer.free_overlay(image.texture);
+            }
+        }
+    }
+}
+
 /// One frame's `ISurface` over the 2D screen.
 pub struct VguiSurface<'a> {
     pub st: &'a mut SurfaceState,
@@ -202,7 +232,7 @@ impl Surface for VguiSurface<'_> {
     }
     /// A skin's pixels, uploaded once under `key`.
     fn rgba_texture(&mut self, key: &str, width: u32, height: u32, rgba: &[u8]) -> Option<Texture> {
-        let name = format!("#skin/{key}");
+        let name = format!("{SKIN}{key}");
         if let Some(t) = self.st.textures.get(&name) {
             return *t;
         }
@@ -504,6 +534,12 @@ pub fn engine_key_to_vgui(key: i32) -> i32 {
 /// The text of a game file, if it loads.
 pub fn read_text(fs: &FileSystem, name: &str) -> Option<String> {
     fs.read(name).map(|d| String::from_utf8_lossy(&d).into_owned()).map_err(|e| log::debug!("{name}: {e}")).ok()
+}
+
+/// The game UI's scheme.
+pub fn tracker_scheme(fs: &FileSystem) -> gs_vgui::scheme::Scheme {
+    const FILE: &str = "resource/TrackerScheme.res";
+    gs_vgui::scheme::Scheme::parse(FILE, "BaseUI", &read_text(fs, FILE).unwrap_or_default())
 }
 
 /// GameUI's filesystem: the engine's search paths.
